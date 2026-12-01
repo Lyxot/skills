@@ -61,6 +61,10 @@ The fans need a one-time setup by the user (agents can't sudo): `sudo sh <skill 
 
 `hwgate pause-stable [--reason TEXT]` keeps new `--stable` jobs waiting (they wait as for heat, and exit 75 at `--max-wait`) until `hwgate resume-stable`; a waiting job hands back fans it pinned while it waited. Running jobs, jobs without `--stable` and `--user-override` are unaffected; `hwgate status` shows the pause. Both are the user's commands: run them only when the user asks.
 
+## Killing a job
+
+`hwgate kill <pid> --reason TEXT` ends a running job (the pid `hwgate status` shows, or its wrapper's) and has it exit 80, logging the reason, e.g. `timeout` or `oom`. It is the user's command: run it only when the user asks.
+
 ## User override
 
 Only when the user explicitly tells you to take the machine for a job, add `--user-override` with their instruction word for word:
@@ -83,6 +87,7 @@ It kills every job holding a slot this job needs (they exit 78) and starts at on
 | 77 | battery below 35%, on battery | tell the user the Mac needs power |
 | 78 | killed by the user's `--user-override` | discard partial results; rerun once, it waits |
 | 79 | `--min-top-clock-residency` not met, or not measurable | the reason is logged; report the numbers as unqualified |
+| 80 | killed by the user with `hwgate kill`; the logged reason says why | discard partial results; fix what the reason names (a hang, memory use) before running it again |
 | 124 | the job hit `--timeout` | it hung, or needs a longer `--timeout` |
 | 2 | bad usage or a request over the budget | fix the request |
 
@@ -91,7 +96,7 @@ It kills every job holding a slot this job needs (they exit 78) and starts at on
 - Never run gated work outside `hwgate` because a slot is busy. Wait or retry.
 - Never pass `--user-override` without the user's explicit, verbatim instruction for that takeover.
 - Never raise `--priority` unless the user asked for that job to go first.
-- Never run `pause-stable` or `resume-stable` unless the user asked.
+- Never run `pause-stable`, `resume-stable` or `kill` unless the user asked.
 - Never under-declare `--cpus`.
 - Never set `HWGATE_FORCE_*`, `HWGATE_STATE_DIR`, `HWGATE_FAN_IDLE_AFTER` or `HWGATE_TOP_CLOCK_MIN_ACTIVE` outside hwgate's own tests.
 - Don't wrap commands that leave a background process behind: it is killed when the job returns.

@@ -115,7 +115,8 @@ Exit codes: the job's own code; 124 on timeout; 75 when --max-wait ran out
 before the job could start; 76 when a --stable job was aborted for
 throttling; 77 when a low battery, on battery
 power, refused the job; 78 when a --user-override killed the job; 79 when
-a --min-top-clock-residency run was not certified at the GPU's top clock; 2 on
+a --min-top-clock-residency run was not certified at the GPU's top clock; 80
+when the user ended the job with `hwgate kill --reason`, which it logs; 2 on
 bad usage or a request larger than the machine's budget.
 """
 
@@ -151,7 +152,8 @@ EXIT_UNSTABLE = 76
 EXIT_LOW_BATTERY = 77
 EXIT_PREEMPTED = 78
 EXIT_UNQUALIFIED = 79
-# Next to a lease: the instruction of the --user-override that killed its job.
+EXIT_KILLED = 80
+# Next to a lease: why its job was killed, a --user-override instruction or a kill reason in JSON.
 PREEMPTED = ".preempted"
 EXIT_USAGE = 2
 DEFAULT_TIMEOUT = 7200
@@ -1368,13 +1370,13 @@ def inside_gated_job(leases):
 
 
 def audit(record):
-    """Append one --user-override event to overrides.log, the record of who took the machine and why."""
+    """Append one --user-override or kill event to overrides.log, the record of who ended which job and why."""
     record["time"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     try:
         with open(os.path.join(STATE_DIR, "overrides.log"), "a") as f:
             f.write(json.dumps(record) + "\n")
     except OSError as e:
-        log("cannot record this --user-override ({})".format(e))
+        log("cannot record this {} in overrides.log ({})".format(record.get("event", "event"), e))
 
 
 def preempt(slots, instruction, handled):
@@ -1390,27 +1392,36 @@ def preempt(slots, instruction, handled):
     for lease in leases:
         if lease["path"] in handled or not set(lease["slots"]) & slots or not isinstance(lease.get("pgid"), int):
             continue
-        if pid_alive(lease["child_pid"]):
-            # Unless its pid now names another process; a start ps cannot give now is asked again next attempt.
-            started, recorded = process_start(lease["child_pid"]), lease.get("child_start")
-            ours = started is not None and recorded in (started, None)
-        else:
-            # A job that exited is finished off by its live wrapper. Without one, a live group can
-            # only be the job's leftovers still holding the slot: no other group can take the id
-            # of a leader that is gone while members remain.
-            ours = not pid_alive(lease["wrapper_pid"]) and group_alive(lease["pgid"])
-        if ours:
+        if owns_its_group(lease):
             handled.add(lease["path"])
             victims.append(lease)
+    kill_jobs(victims, json.dumps({"by": "override", "instruction": instruction}), "--user-override",
+              {"instruction": instruction})
+
+
+def owns_its_group(lease):
+    """Whether the lease's process group is still that job's, so signalling it cannot hit another process."""
+    if pid_alive(lease["child_pid"]):
+        # Unless its pid now names another process; a start ps cannot give now is asked again next attempt.
+        started, recorded = process_start(lease["child_pid"]), lease.get("child_start")
+        return started is not None and recorded in (started, None)
+    # A job that exited is finished off by its live wrapper. Without one, a live group can
+    # only be the job's leftovers still holding the slot: no other group can take the id
+    # of a leader that is gone while members remain.
+    return not pid_alive(lease["wrapper_pid"]) and group_alive(lease["pgid"])
+
+
+def kill_jobs(victims, marker, who, record):
+    """Tell each job's wrapper why through its marker file, then end its group, giving it KILL_GRACE to exit."""
     for lease in victims:
         try:
             with open(lease["path"] + PREEMPTED, "w") as f:
-                f.write(instruction)
+                f.write(marker)
         except OSError:
             pass
-        log("--user-override: killing {}".format(describe_holder(lease)))
-        audit({"event": "killed", "pid": os.getpid(), "instruction": instruction, "victim": lease.get("cmd", "?"),
-               "victim_pid": lease.get("child_pid"), "victim_cwd": lease.get("cwd")})
+        log("{}: killing {}".format(who, describe_holder(lease)))
+        audit(dict(record, event="killed", pid=os.getpid(), victim=lease.get("cmd", "?"),
+                   victim_pid=lease.get("child_pid"), victim_cwd=lease.get("cwd")))
         kill_group(lease["pgid"], signal.SIGTERM)
     deadline = time.time() + KILL_GRACE
     while time.time() < deadline and any(pid_alive(lease["child_pid"]) for lease in victims):
@@ -1870,6 +1881,8 @@ def cmd_run(args):
 
     watch = ThrottleWatch(needs, args.throttle_budget, args.min_freq_ratio) if args.stable else None
     fans = start_run_fans() if watch else None
+    # What hwgate itself did to end the job; the job's own exit code can collide with hwgate's.
+    ended_by = None
     try:
         while True:
             try:
@@ -1879,7 +1892,7 @@ def cmd_run(args):
                 if deadline and time.time() >= deadline:
                     log("timeout after {}s; killing the job's process group".format(args.timeout))
                     terminate(proc)
-                    rc = EXIT_TIMEOUT
+                    rc, ended_by = EXIT_TIMEOUT, "timeout"
                     break
                 # Read every run, so heat caused by any job delays the next --stable one.
                 now_state = read_thermal()[0]
@@ -1895,18 +1908,23 @@ def cmd_run(args):
                         time.time() - info["started"], reason, args.throttle_budget, STABLE_COOLDOWN)
                 )
                 terminate(proc)
-                rc = EXIT_UNSTABLE
+                rc, ended_by = EXIT_UNSTABLE, "unstable"
                 break
         try:
             with open(lease_file + PREEMPTED) as f:
                 said = f.read()
         except OSError:
             said = None
-        if said is not None:
+        killed = kill_reason(said)
+        if killed is not None:
+            log("KILLED by the user with hwgate kill, reason: {!r}. Treat partial results as invalid, and fix that"
+                " cause before running it again.".format(killed))
+            rc, ended_by = EXIT_KILLED, "killed"
+        elif said is not None:
             log("KILLED by a --user-override: the user asked for this machine ({!r}). Treat partial results as"
-                " invalid; a rerun waits behind that job.".format(said))
-            rc = EXIT_PREEMPTED
-        if residency and rc not in (EXIT_UNSTABLE, EXIT_PREEMPTED, EXIT_TIMEOUT):
+                " invalid; a rerun waits behind that job.".format(override_instruction(said)))
+            rc, ended_by = EXIT_PREEMPTED, "preempted"
+        if residency and ended_by is None:
             passed, report = residency.verdict(args.min_top_clock_residency)
             if passed:
                 log("--stable: " + report)
@@ -1916,7 +1934,7 @@ def cmd_run(args):
                     "" if rc == 0 else "; the job's own exit status is kept"))
                 # The job's own failure says more than the qualification does.
                 rc = EXIT_UNQUALIFIED if rc == 0 else rc
-        if watch and rc not in (EXIT_UNSTABLE, EXIT_PREEMPTED):
+        if watch and ended_by in (None, "timeout"):
             log("--stable run: " + watch.summary())
             for line in watch.advice():
                 log(line)
@@ -2145,6 +2163,58 @@ def cmd_pause_stable(args):
     return 0
 
 
+def read_marker(marker):
+    try:
+        said = json.loads(marker)
+    except (TypeError, ValueError):
+        return None
+    return said if isinstance(said, dict) else None
+
+
+def kill_reason(marker):
+    """The reason a hwgate kill left in a job's marker, or None for a --user-override's (or no) marker."""
+    said = read_marker(marker)
+    return said.get("reason") if said and said.get("by") == "kill" else None
+
+
+def override_instruction(marker):
+    """A --user-override's instruction; a marker from before markers were JSON is the instruction itself."""
+    said = read_marker(marker)
+    return said.get("instruction", marker) if said and said.get("by") == "override" else marker
+
+
+def cmd_kill(args):
+    if not args.reason.strip():
+        log("kill needs a reason the job's agent can act on, e.g. --reason timeout")
+        return EXIT_USAGE
+    with admit_lock(timeout=5.0) as locked:
+        leases = scan_leases() if locked else None
+    if leases is None:
+        log("another hwgate is holding the admission lock; try again")
+        return 1
+    # Only a lease holding slots has a wrapper of its own to read the reason; a nested job's
+    # cores lease shares its parent's process group, so killing it is killing the parent.
+    jobs = [lease for lease in leases if lease["slots"] and isinstance(lease.get("pgid"), int)]
+    # The job pid status shows wins: a job that runs a nested hwgate directly has that wrapper as its job.
+    match = ([lease for lease in jobs if lease.get("child_pid") == args.pid]
+             or [lease for lease in jobs if lease.get("wrapper_pid") == args.pid])[:1]
+    if not match:
+        nested = [lease for lease in leases if not lease["slots"] and lease.get("child_pid") == args.pid]
+        outer = [lease for lease in jobs if nested and lease.get("pgid") == nested[0].get("pgid")]
+        if outer:
+            log("pid {} is a job nested inside job {}; kill that one".format(args.pid, outer[0].get("child_pid")))
+        else:
+            running = ", ".join(str(lease.get("child_pid")) for lease in jobs if lease.get("child_pid")) or "none"
+            log("no running hwgate job has pid {} (running: {})".format(args.pid, running))
+        return 1
+    if not owns_its_group(match[0]):
+        log("pid {} no longer names that job; nothing was killed".format(args.pid))
+        return 1
+    kill_jobs(match, json.dumps({"by": "kill", "reason": args.reason}), "kill", {"reason": args.reason})
+    print("killed pid {}; it exits {} and reports: {}".format(args.pid, EXIT_KILLED, args.reason))
+    return 0
+
+
 def cmd_resume_stable(args):
     try:
         os.remove(os.path.join(STATE_DIR, "stable-paused"))
@@ -2175,11 +2245,14 @@ def main():
     pause = sub.add_parser("pause-stable", help="keep new --stable jobs waiting until resume-stable; running jobs go on")
     pause.add_argument("--reason", default="", help="shown to waiting jobs and in status")
     sub.add_parser("resume-stable", help="let --stable jobs start again")
+    kill = sub.add_parser("kill", help="kill a running job, telling its agent why (it exits 80 and logs the reason)")
+    kill.add_argument("pid", type=int, help="the job's pid as hwgate status shows it, or its wrapper's")
+    kill.add_argument("--reason", required=True, help="what went wrong, e.g. timeout or oom; the killed job reports it")
     args = parser.parse_args()
     for directory in ("leases", "queue"):
         os.makedirs(os.path.join(STATE_DIR, directory), exist_ok=True)
     return {"run": cmd_run, "status": cmd_status, "pause-stable": cmd_pause_stable,
-            "resume-stable": cmd_resume_stable}[args.action](args)
+            "resume-stable": cmd_resume_stable, "kill": cmd_kill}[args.action](args)
 
 
 if __name__ == "__main__":

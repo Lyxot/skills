@@ -802,6 +802,53 @@ def overrides(tmp_path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+@pytest.mark.parametrize("by_wrapper", [False, True], ids=["job-pid", "wrapper-pid"])
+def test_kill_ends_a_job_and_the_job_reports_the_reason(gate, tmp_path, by_wrapper):
+    holder = gate.background("run", "--needs", "gpu", "--stable", "--max-wait", "3", "--", "sleep", "60")
+    status = wait_for_status(gate, "sleep 60")
+    pid = holder.pid if by_wrapper else int(re.search(r"\(job (\d+)\)", status).group(1))
+    result = gate("kill", str(pid), "--reason", "oom")
+    assert result.returncode == 0, result.stderr
+    _, err = holder.communicate(timeout=20)
+    assert holder.returncode == 80, err
+    assert "reason: 'oom'" in err and "fix that cause" in err, err
+    assert "stable run:" not in err, err
+    assert [(e["event"], e["reason"]) for e in overrides(tmp_path)] == [("killed", "oom")]
+
+
+@pytest.mark.parametrize("args, code", [(["1", "--reason", "timeout"], 1), (["1", "--reason", " "], 2)],
+                         ids=["no-such-job", "blank-reason"])
+def test_kill_refuses_without_a_running_job_or_a_reason(gate, args, code):
+    result = gate("kill", *args)
+    assert result.returncode == code, result.stderr
+
+
+def test_an_override_instruction_shaped_like_a_kill_is_still_an_override(gate):
+    holder = gate.background("run", "--needs", "gpu", "--max-wait", "3", "--", "sleep", "60")
+    instruction = '{"by": "kill", "reason": "oom"}'
+    result = gate("run", "--needs", "gpu", "--max-wait", "20", "--user-override", instruction, "--", "true")
+    assert result.returncode == 0, result.stderr
+    _, err = holder.communicate(timeout=20)
+    assert holder.returncode == 78 and "--user-override" in err, err
+
+
+def test_a_job_exiting_80_itself_keeps_its_stable_report(gate):
+    result = gate("run", "--needs", "gpu", "--stable", "--max-wait", "3", "--", "sh", "-c", "exit 80")
+    assert result.returncode == 80
+    assert "stable run:" in result.stderr and "KILLED" not in result.stderr, result.stderr
+
+
+def test_kill_of_a_pid_two_jobs_name_ends_only_the_job_status_shows(gate, tmp_path):
+    holder = gate.background("run", "--needs", "cpu", "--cpus", "2", "--", sys.executable, str(HWGATE),
+                             "run", "--needs", "gpu", "--", "sleep", "20")
+    wait_for_status(gate, "gpu: 1 of")  # the inner job holds its own slot, so its wrapper is the outer job's pid
+    outer = int(re.search(r"cpu: .*\(job (\d+)\)", gate("status").stdout).group(1))
+    result = gate("kill", str(outer), "--reason", "timeout")
+    assert result.returncode == 0, result.stderr
+    assert holder.wait(timeout=20) == 80
+    assert [e["event"] for e in overrides(tmp_path)] == ["killed"]
+
+
 def test_a_user_override_kills_the_holder_runs_at_once_and_is_recorded(gate, tmp_path):
     holder = gate.background("run", "--needs", "gpu", "--stable", "--max-wait", "3", "--", "sleep", "60")
     result = gate("run", "--needs", "gpu", "--max-wait", "20", "--user-override", "run my eval now", "--",
@@ -1564,6 +1611,38 @@ def test_a_nested_job_is_charged_what_it_declares_beyond_its_parent(gate):
     assert "charging the difference" in result.stderr
     # The extra charge is cores only: one job is still one seat, or two such jobs fill a slot.
     assert "cpu: 1 of 3 jobs" in result.stdout, result.stdout
+
+
+def nested_lease(gate):
+    until = time.time() + 10
+    while True:
+        nested = []
+        for path in gate.leases.glob("*.json"):
+            try:
+                nested.append(json.loads(path.read_text()))
+            except (OSError, ValueError):
+                pass  # caught mid-rewrite; the next poll reads it whole
+        nested = [lease for lease in nested if lease.get("slots") == [] and lease.get("child_pid")]
+        if nested:
+            return nested[0]
+        assert time.time() < until, "the nested job's lease never appeared"
+        time.sleep(0.05)
+
+
+def test_kill_points_a_nested_job_at_the_job_holding_the_slot(gate):
+    gate.background("run", "--needs", "cpu", "--cpus", "2", "--", "sh", "-c",
+                    "{} {} run --needs cpu --cpus 4 -- sleep 20; true".format(sys.executable, HWGATE))
+    result = gate("kill", str(nested_lease(gate)["child_pid"]), "--reason", "oom")
+    assert result.returncode == 1 and "is a job nested inside job" in result.stderr, result.stderr
+
+
+def test_kill_of_a_job_that_execs_a_nested_one_kills_it_once(gate, tmp_path):
+    holder = gate.background("run", "--needs", "cpu", "--cpus", "2", "--", sys.executable, str(HWGATE),
+                             "run", "--needs", "cpu", "--cpus", "4", "--", "sleep", "20")
+    result = gate("kill", str(nested_lease(gate)["child_pid"]), "--reason", "oom")
+    assert result.returncode == 0, result.stderr
+    assert holder.wait(timeout=20) == 80
+    assert [e["event"] for e in overrides(tmp_path)] == ["killed"]
 
 
 def test_the_charge_for_a_nested_job_holds_the_next_job_back(gate):
