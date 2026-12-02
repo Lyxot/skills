@@ -32,7 +32,7 @@ machine were hot, until `hwgate resume-stable`; running jobs, jobs without
 
 Jobs share a slot: up to SLOT_PARALLEL of them hold one at a time, because work
 that is not being timed loses little to running alongside other work. --stable is
-what asks for the machine alone. A
+what asks for its slots alone. A
 job waiting for a whole slot raises a barrier, so overlapping sharers cannot
 starve it. --priority N (default 0) orders waiters: a job does not start while
 one with a higher priority waits for a slot it needs, and drops any barrier it
@@ -55,7 +55,9 @@ enforce and cannot derive correctly is worse than no number, so there is none.
 
 Stable-performance jobs (--stable: benchmarks, timing or throughput runs):
   - start only at nominal, after HWGATE_STABLE_COOLDOWN seconds without any
-    reading of fair or worse, and take every slot so nothing else competes;
+    reading of fair or worse, and take the slots they claim alone, so nothing
+    else competes for them (a GPU benchmark leaves the cpu slot to others); only
+    one --stable job runs at a time;
   - are killed with exit 76 once they are throttled: the thermal state is
     above nominal AND a watched unit (the GPU for --needs gpu, the P-cores
     for --needs cpu) runs, while busy, more than 10% below its own median
@@ -155,6 +157,8 @@ EXIT_UNQUALIFIED = 79
 EXIT_KILLED = 80
 # Next to a lease: why its job was killed, a --user-override instruction or a kill reason in JSON.
 PREEMPTED = ".preempted"
+# Held by the one running --stable job, beside its slots.
+STABLE_LOCK = "stable"
 EXIT_USAGE = 2
 DEFAULT_TIMEOUT = 7200
 KILL_GRACE = 10.0
@@ -177,7 +181,7 @@ BATTERY_DRAIN_MA = 200
 ADMIT_WAIT = 10.0
 # A wait whose reason has not changed is repeated this often, so a long one does not look hung.
 WAIT_REMINDER = 60.0
-# Jobs share a slot. This is how many may hold one at once; --stable takes it alone.
+# Jobs share a slot. This is how many may hold one at once; --stable takes the slots it claims alone.
 SLOT_PARALLEL = 3
 # Thread-pool knobs a declared core count answers. A value the caller chose is
 # left alone; one an enclosing gated job was given is replaced, since it sizes
@@ -1379,8 +1383,9 @@ def audit(record):
         log("cannot record this {} in overrides.log ({})".format(record.get("event", "event"), e))
 
 
-def preempt(slots, instruction, handled):
-    """Kill every job holding one of these slots, telling its wrapper why, and give each KILL_GRACE to exit.
+def preempt(slots, instruction, handled, stable=False):
+    """Kill every job holding one of these slots (and, for a --stable job, the running --stable job),
+    telling its wrapper why, and give each KILL_GRACE to exit.
 
     A victim's lease stays live while its wrapper cleans up, so `handled` remembers whom
     earlier attempts dealt with: each job is killed and recorded once, and a pgid it
@@ -1390,7 +1395,8 @@ def preempt(slots, instruction, handled):
         leases = scan_leases() if locked else []
     victims = []
     for lease in leases:
-        if lease["path"] in handled or not set(lease["slots"]) & slots or not isinstance(lease.get("pgid"), int):
+        wanted = set(lease["slots"]) & slots or (stable and lease.get("stable"))
+        if lease["path"] in handled or not wanted or not isinstance(lease.get("pgid"), int):
             continue
         if owns_its_group(lease):
             handled.add(lease["path"])
@@ -1436,10 +1442,10 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
     Every refusal leaves through refuse(), so no path can keep a barrier it is no
     longer owed.
     """
-    # --stable collapses every slot to exclusive, which only works for a job that
-    # acquires; one that inherits its slots never gets here, so --stable refuses to
-    # run inside another job at all. An override takes what it needs whole.
-    need = (set(SLOTS) if stable else set(requested)) - held
+    # --stable takes the slots it claims whole, plus STABLE_LOCK so only one runs at a
+    # time; that only works for a job that acquires, so --stable refuses to run inside
+    # another job at all. An override takes what it needs whole.
+    need = set(requested) - held
     share = set() if stable or override else set(need)
 
     def refuse(reason, blocking=frozenset(), fds=()):
@@ -1464,7 +1470,9 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
             for waiter in read_queue():
                 # Checked before any barrier is raised, so a refusal here drops this job's barriers.
                 # A paused --stable waiter cannot start, so it holds no one back.
-                if waiter.get("pid") == os.getpid() or not set(waiter.get("needs", ())) & need or (
+                # --stable jobs also queue behind each other, whatever slots they claim: one runs at a time.
+                competes = set(waiter.get("needs", ())) & need or (stable and waiter.get("stable"))
+                if waiter.get("pid") == os.getpid() or not competes or (
                         pause and waiter.get("stable") and not waiter.get("override")):
                     continue
                 if waiter.get("priority", 0) != priority:
@@ -1472,7 +1480,7 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
                         return refuse("pid {} has priority {} and goes first".format(
                             waiter.get("pid"), waiter.get("priority")))
                     continue
-                # A --stable job would hold every slot alone for its whole run; quick shared work goes first.
+                # A --stable job holds its slots alone for its whole run; quick shared work goes first.
                 if bool(waiter.get("stable")) != stable:
                     if stable:
                         return refuse("pid {} is waiting without --stable and goes first".format(waiter.get("pid")))
@@ -1498,6 +1506,13 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
             if holder:
                 return refuse("{} is waiting for the whole {} slot and goes first".format(holder, slot))
         fds = {}
+        if stable:
+            fd = try_lock(STABLE_LOCK)
+            if fd is None:
+                running = [lease for lease in leases if lease.get("stable")]
+                return refuse("another --stable job is running{}; one runs at a time".format(
+                    ": " + describe_holder(running[0]) if running else ""))
+            fds[STABLE_LOCK] = fd
         # Take slots all-or-nothing, never holding one while waiting for another.
         for slot in [s for s in SLOTS if s in need]:
             fd = try_lock(slot, shared=slot in share)
@@ -1505,7 +1520,7 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
                 reap_abandoned(read_info(slot), slot + " job")
                 reason = "{} slot busy{}".format(slot, holder_summary(slot, leases))
                 if stable:
-                    reason += "; --stable runs alone"
+                    reason += "; --stable takes its slots alone"
                 sharers = {slot} if slot not in share and any(
                     slot in l["shared"] for l in leases) else set()
                 return refuse(reason, sharers, fds.values())
@@ -1514,7 +1529,7 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
         notice = sharing_notice(share, want, leases)
         if notice:
             log(notice)
-        lease_fd, lease = new_lease(want, fds, share)
+        lease_fd, lease = new_lease(want, [s for s in fds if s in SLOTS], share)
         return fds, (lease_fd, lease), share, None
 
 
@@ -1580,7 +1595,7 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
     last_key, last_logged = None, 0.0
     barriers, handled = {}, set()
     record = dict(queued or {}, pid=os.getpid(), since=start, reason="starting",
-                  needs=sorted((set(SLOTS) if stable else set(requested)) - held), stable=stable,
+                  needs=sorted(set(requested) - held), stable=stable,
                   override=bool(override), priority=priority, ahead=False)
     # Listed before the first attempt, so a later job that asks while this one is between attempts sees it.
     try:
@@ -1592,7 +1607,7 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
         while True:
             if override:
                 # Each attempt, since a job can take the slot while the killed one is exiting.
-                preempt((set(SLOTS) if stable else set(requested)) - held, override, handled)
+                preempt(set(requested) - held, override, handled, stable)
                 state, reason = read_thermal()[0], None
             else:
                 hold, refused = battery_hold(battery())
@@ -1810,9 +1825,10 @@ def cmd_run(args):
         if inside_another_job(held):
             log("--user-override cannot run inside another gated job, which it could end up killing; run it on its own")
             return EXIT_USAGE
-        log("--user-override: on the user's instruction {!r}, killing whatever holds {} and starting now,"
+        log("--user-override: on the user's instruction {!r}, killing whatever holds {}{} and starting now,"
             " past every heat, battery and queue check".format(
-                override, ", ".join(sorted(set(SLOTS) if args.stable else needs))))
+                override, ", ".join(sorted(needs)), " and the running --stable job, since one runs at a time"
+                if args.stable else ""))
         audit({"event": "override", "pid": os.getpid(), "instruction": override,
                "cmd": " ".join(command), "cwd": os.getcwd()})
     if needs <= held:
@@ -1839,6 +1855,7 @@ def cmd_run(args):
         log("gave up after waiting {}s; nothing was started".format(args.max_wait))
         return EXIT_GAVE_UP
     lease_fd, lease_file = lease
+    slots = [s for s in fds if s in SLOTS]
 
     env = declared_env(dict(os.environ), args)
     env[HELD_ENV] = ",".join(s for s in SLOTS if s in held or s in fds)
@@ -1859,7 +1876,7 @@ def cmd_run(args):
         "child_start": process_start(proc.pid),
         "cmd": " ".join(command),
         "cwd": os.getcwd(),
-        "slots": sorted(fds),
+        "slots": sorted(slots),
         "shared": sorted(share),
         "cpus": want,
         "thermal_at_start": THERMAL_NAMES.get(state, state),
@@ -1870,7 +1887,7 @@ def cmd_run(args):
     write_lease(lease_fd, info)
     # A shared slot has several holders, so it has no one holder to name; those
     # jobs are listed by their leases instead.
-    for slot in set(fds) - share:
+    for slot in set(slots) - share:
         write_info(slot, info)
 
     def forward(signum, _frame):
@@ -1948,7 +1965,7 @@ def cmd_run(args):
         kill_group(proc.pid, signal.SIGKILL)
         # While the slots are still held, or the next --stable run could pin them first.
         release_fans()
-        for slot in set(fds) - share:
+        for slot in set(slots) - share:
             remove_info(slot)
         for leftover in (lease_file, lease_file + PREEMPTED):
             try:
@@ -2109,7 +2126,8 @@ def cmd_status(args):
     if waiters:
         print()
         print("queue: {} waiting{}".format(len(waiters), ", in the order they start among jobs needing the same"
-                                           " slot: by priority, then jobs without --stable, then earliest arrival"
+                                           " slot (and among --stable jobs, which run one at a time): by priority,"
+                                           " then jobs without --stable, then earliest arrival"
                                            if len(waiters) > 1 else ""))
         for waiter in waiters:
             bits = [paint("--user-override", "red")] if waiter.get("override") else []
@@ -2232,13 +2250,13 @@ def main():
     run.add_argument("--needs", type=parse_slots, required=True, help="gpu, cpu, or gpu,cpu")
     run.add_argument("--cpus", type=positive_int, help="cores this job will use: charges that many to the cpu budget instead of a share of the pool, so honest declarations fit more work on the machine")
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds before the job is killed; 0 disables (default %(default)s)")
-    run.add_argument("--priority", type=int, default=0, help="while a waiting job with a higher priority needs a slot this job needs, this one does not start; equal priorities keep the usual order (default %(default)s)")
+    run.add_argument("--priority", type=int, default=0, help="while a waiting job with a higher priority needs a slot this job needs, or both are --stable, this one does not start; equal priorities keep the usual order (default %(default)s)")
     run.add_argument("--max-wait", type=float, default=0, help="seconds to wait for admission before exiting 75; 0 waits forever")
-    run.add_argument("--stable", action="store_true", help="needs stable performance: start alone at nominal after a cooldown, abort with 76 once throttled")
+    run.add_argument("--stable", action="store_true", help="needs stable performance: take the claimed slots alone (one --stable job at a time) at nominal after a cooldown, abort with 76 once throttled")
     run.add_argument("--throttle-budget", type=float, default=DEFAULT_THROTTLE_BUDGET, help="--stable: seconds of continuous throttling (heat plus a frequency drop) tolerated before aborting (default %(default)s)")
     run.add_argument("--min-top-clock-residency", type=residency_threshold, help="--stable --needs gpu: exit 79 unless the GPU spent at least this fraction of the job's active time at its hardware-maximum clock, counted over the whole job (e.g. 0.99); off by default")
     run.add_argument("--min-freq-ratio", type=float, help="--stable: also abort with 76 once a busy unit stays below this fraction of its hardware maximum frequency for longer than --throttle-budget, whatever the heat (e.g. 0.85)")
-    run.add_argument("--user-override", metavar="INSTRUCTION", help="ONLY when the user explicitly told you to take the machine for this job, never on your own judgement or a standing permission: their instruction, quoted verbatim. Kills every job holding the slots this job needs (--cpus counts as needing the cpu slot; killed jobs exit 78) and starts it at once with those slots to itself, past every heat, battery and queue check (a --stable one can still exit 76 once running). Logged to overrides.log")
+    run.add_argument("--user-override", metavar="INSTRUCTION", help="ONLY when the user explicitly told you to take the machine for this job, never on your own judgement or a standing permission: their instruction, quoted verbatim. Kills every job holding the slots this job needs, and with --stable the running --stable job too (--cpus counts as needing the cpu slot; killed jobs exit 78) and starts it at once with those slots to itself, past every heat, battery and queue check (a --stable one can still exit 76 once running). Logged to overrides.log")
     run.add_argument("command", nargs=argparse.REMAINDER)
     status = sub.add_parser("status", help="show thermal state and who holds each slot")
     status.add_argument("--full", action="store_true", help="print each job's whole command instead of one line of it")

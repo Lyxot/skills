@@ -366,15 +366,43 @@ def test_fair_heat_still_lets_jobs_share_a_slot(gate):
     assert other.returncode == 0 and "ran" in other.stdout, other.stderr
 
 
-def test_a_stable_job_takes_every_slot(gate):
-    """Only --stable makes a cpu job wait for the gpu slot as well."""
+def test_a_stable_job_takes_only_its_slots_alone(gate):
     gate.background("run", "--needs", "gpu", "--", "sleep", "20")
-    shares = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "0.2", "--", "echo", "ran")
-    assert shares.returncode == 0
-    alone = gate("run", "--needs", "cpu", "--stable", "--max-wait", "0.2", "--", "true",
-                 HWGATE_COOLDOWN=0)
+    beside = gate("run", "--needs", "cpu", "--stable", "--max-wait", "2", "--", "echo", "ran", HWGATE_COOLDOWN=0)
+    assert beside.returncode == 0 and "ran" in beside.stdout, beside.stderr
+    alone = gate("run", "--needs", "gpu", "--stable", "--max-wait", "0.2", "--", "true", HWGATE_COOLDOWN=0)
     assert alone.returncode == 75
-    assert "gpu slot busy" in alone.stderr and "--stable runs alone" in alone.stderr
+    assert "gpu slot busy" in alone.stderr and "--stable takes its slots alone" in alone.stderr, alone.stderr
+
+
+def test_a_gpu_benchmark_runs_beside_cpu_work_but_one_stable_job_at_a_time(gate):
+    bench = gate.background("run", "--needs", "gpu", "--stable", "--max-wait", "3", "--", "sleep", "20",
+                            HWGATE_COOLDOWN=0)
+    wait_for_status(gate, "gpu: busy")
+    tests = gate("run", "--needs", "cpu", "--cpus", "2", "--max-wait", "1", "--", "echo", "ran")
+    assert tests.returncode == 0 and "ran" in tests.stdout, tests.stderr
+    second = gate("run", "--needs", "cpu", "--stable", "--max-wait", "0.5", "--", "true", HWGATE_COOLDOWN=0)
+    assert second.returncode == 75, second.stderr
+    assert "another --stable job is running: pid" in second.stderr, second.stderr
+    bench.terminate()
+    bench.wait(timeout=20)
+
+
+@pytest.mark.parametrize("stable", [True, False], ids=["stable-job", "plain-job"])
+def test_a_stable_override_clears_only_the_running_stable_job_beyond_its_slots(gate, stable):
+    other = gate.background("run", "--needs", "gpu", *(["--stable"] if stable else []), "--max-wait", "3", "--",
+                            "sleep", "60", HWGATE_COOLDOWN=0)
+    wait_for_status(gate, "gpu: busy" if stable else "gpu: 1 of")
+    result = gate("run", "--needs", "cpu", "--stable", "--max-wait", "20", "--user-override", "bench the cpu now",
+                  "--", "echo", "ran", HWGATE_COOLDOWN=0)
+    assert result.returncode == 0 and "ran" in result.stdout, result.stderr
+    assert ("and the running --stable job" in result.stderr), result.stderr
+    if stable:
+        assert other.wait(timeout=20) == 78
+    else:
+        assert other.poll() is None, "an ordinary job on another slot was killed"
+        other.terminate()
+        other.wait(timeout=20)
 
 
 def test_a_nested_job_is_not_held_back_by_a_barrier(gate):
@@ -552,8 +580,8 @@ def test_status_lists_a_job_once_and_fits_its_command_to_a_line(gate):
                     sys.executable, "-c", "import time; time.sleep(30)", *args)
     status = gate("status").stdout
     pid = [json.loads(p.read_text()) for p in gate.leases.glob("*.json")][0]["child_pid"]
-    assert "gpu: busy (job {})".format(pid) in status and "cpu: busy (job {})".format(pid) in status, status
-    assert status.count("job {}: --stable, holds gpu+cpu".format(pid)) == 1, status
+    assert "gpu: busy (job {})".format(pid) in status and "cpu: free" in status, status
+    assert status.count("job {}: --stable, holds gpu".format(pid)) == 1, status
     command = next(line for line in status.splitlines() if "time.sleep(30)" in line)
     cut = re.search(r"^ +(.*) … \(\+(\d+) words\)$", command)
     assert len(command) <= 160 and cut, command
@@ -614,7 +642,7 @@ def test_status_lists_waiting_jobs_by_arrival_and_tags_whole_slot_takers(gate):
         assert first < second, status
         assert "needs gpu, waiting" in lines[first] and "whole slot" not in lines[first], status
         assert "slot is full" in lines[first + 1] and lines[first + 2].strip() == "echo older", status
-        assert "--stable, needs gpu+cpu" in lines[second], status
+        assert "--stable, needs gpu," in lines[second], status
         assert "by priority, then jobs without --stable, then earliest arrival" in status
         # It gives way to the older waiter, so it holds no barrier against it.
         assert "whole slot" not in lines[second], status
@@ -665,7 +693,7 @@ def test_a_queue_entry_that_cannot_be_written_leaves_nothing_behind(monkeypatch,
     assert len(os.listdir("/dev/fd")) == before
 
 
-def test_status_shows_a_stable_waiter_held_back_by_heat_needs_every_slot_and_holds_no_barrier(gate):
+def test_status_shows_a_stable_waiter_held_back_by_heat_needs_only_its_slots_and_holds_no_barrier(gate):
     gate.background("run", "--needs", "cpu", "--cpus", "1", "--", "sleep", "30")
     waiter = subprocess.Popen([sys.executable, str(HWGATE), "run", "--needs", "gpu", "--stable", "--max-wait", "30",
                                "--", "true"], env=gate.environ(HWGATE_FORCE_THERMAL=1),
@@ -673,7 +701,7 @@ def test_status_shows_a_stable_waiter_held_back_by_heat_needs_every_slot_and_hol
     try:
         lines = wait_for_status(gate, "queue: 1 waiting").splitlines()
         line = next(line for line in lines if line.startswith("  pid {}:".format(waiter.pid)))
-        assert "needs gpu+cpu" in line and "hold back" not in line, lines
+        assert "needs gpu," in line and "gpu+cpu" not in line and "hold back" not in line, lines
     finally:
         waiter.kill()
         waiter.wait()
@@ -938,6 +966,8 @@ def test_a_user_override_clears_a_job_stranded_by_a_killed_wrapper(gate, tmp_pat
     wrapper.wait()
     wait_for_exit(pid)  # its main process has exited; the background sleep still holds the slot
     assert gate("run", "--needs", "gpu", "--max-wait", "1", "--", "true").returncode == 75
+    other = gate("run", "--needs", "cpu", "--stable", "--max-wait", "1", "--", "true", HWGATE_COOLDOWN=0)
+    assert other.returncode == 75 and "one runs at a time" in other.stderr, other.stderr
     result = gate("run", "--needs", "gpu", "--max-wait", "20", "--user-override", "now", "--", "echo", "ran")
     assert result.returncode == 0 and "ran" in result.stdout, result.stderr
     assert [e["event"] for e in overrides(tmp_path)] == ["override", "killed"]
@@ -1972,9 +2002,21 @@ def queued_waiter(gate, *args, **extra):
     return proc
 
 
+def test_stable_jobs_start_in_arrival_order_whatever_slots_they_claim(gate):
+    gate.background("run", "--needs", "gpu", "--", "sleep", "20")
+    earlier = queued_waiter(gate, "--needs", "gpu", "--stable", "--max-wait", "25", "--", "true", HWGATE_COOLDOWN=0)
+    try:
+        later = gate("run", "--needs", "cpu", "--stable", "--max-wait", "0.5", "--", "echo", "ran", HWGATE_COOLDOWN=0)
+        assert later.returncode == 75, later.stderr
+        assert "pid {} has waited longer and goes first".format(earlier.pid) in later.stderr, later.stderr
+    finally:
+        earlier.kill()
+        earlier.wait()
+
+
 def test_a_waiting_higher_priority_job_holds_back_jobs_needing_its_slots(gate):
-    """The stable waiter needs both slots and waits on a cpu sharer, so the gpu is free."""
-    gate.background("run", "--needs", "cpu", "--cpus", "1", "--", "sleep", "20")
+    """The stable waiter waits behind another --stable job on the cpu, so the gpu is free."""
+    gate.background("run", "--needs", "cpu", "--stable", "--", "sleep", "20", HWGATE_COOLDOWN=0)
     high = queued_waiter(gate, "--needs", "gpu", "--stable", "--priority", "1", "--max-wait", "25", "--", "true",
                          HWGATE_COOLDOWN=0)
     try:
@@ -2154,10 +2196,10 @@ def test_jobs_start_in_arrival_order_within_a_priority(gate):
 
 
 def test_an_earlier_stable_waiter_does_not_hold_back_later_shared_work(gate):
-    gate.background("run", "--needs", "cpu", "--cpus", "4", "--", "sleep", "20")
+    gate.background("run", "--needs", "cpu", "--stable", "--", "sleep", "20", HWGATE_COOLDOWN=0)
     stable = queued_waiter(gate, "--needs", "gpu", "--stable", "--max-wait", "25", "--", "true", HWGATE_COOLDOWN=0)
     try:
-        later = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "1", "--", "echo", "ran")
+        later = gate("run", "--needs", "gpu", "--max-wait", "1", "--", "echo", "ran")
         assert later.returncode == 0 and "ran" in later.stdout, later.stderr
     finally:
         stable.kill()

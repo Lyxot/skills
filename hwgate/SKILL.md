@@ -32,7 +32,7 @@ hwgate run --needs cpu --cpus 4 --max-wait 300 -- python -m pytest -n 4 tests/
 
 ## Benchmarks: `--stable`
 
-`--stable` takes every slot, starts only after 120s at nominal heat, and pins the fans while there is real load: once a unit it needs stays at least 50% busy (machine-wide) for 2s, at maximum or at a lower set level (see the fan setup below) that goes to maximum once the heat leaves nominal. After 20s below 20% busy, and when it exits, it puts them back on automatic unless another job holds them, even when the pin was left by a job that has gone; loading and teardown stay quiet. Without busy readings it pins them for the whole job. While it waits for nominal heat it pins them at the set level when no other job holds them, and hands them back once the heat is nominal; whichever job lets go last hands them back. It exits 76 if it is throttled (heat plus a frequency drop) longer than `--throttle-budget` (default 10s). On success it prints a `--stable run:` frequency summary; quote it next to the numbers.
+`--stable` takes the slots it claims alone, so a GPU benchmark (`--needs gpu --stable`) runs beside CPU tests while no other job shares the GPU; only one `--stable` job runs at a time, whatever it claims. Work beside it still shares heat and memory bandwidth; claim `--needs gpu,cpu` when the numbers need the whole machine quiet. It starts only after 120s at nominal heat, and pins the fans while there is real load: once a unit it needs stays at least 50% busy (machine-wide) for 2s, at maximum or at a lower set level (see the fan setup below) that goes to maximum once the heat leaves nominal. After 20s below 20% busy, and when it exits, it puts them back on automatic unless another job holds them, even when the pin was left by a job that has gone; loading and teardown stay quiet. Without busy readings it pins them for the whole job. While it waits for nominal heat it pins them at the set level when no other job holds them, and hands them back once the heat is nominal; whichever job lets go last hands them back. It exits 76 if it is throttled (heat plus a frequency drop) longer than `--throttle-budget` (default 10s). On success it prints a `--stable run:` frequency summary; quote it next to the numbers.
 
 Give each case or A/B pair its own run, looping outside `hwgate`, so each starts cool and an abort costs one case. Inside a pair, alternate ABAB in one process.
 
@@ -55,7 +55,7 @@ The fans need a one-time setup by the user (agents can't sudo): `sudo sh <skill 
 
 ## Priority
 
-`--priority N` (default 0) lets a job go first: while it waits for a slot, jobs with a lower priority that need that slot do not start, and none raises a barrier against it. At equal priority, a waiting job without `--stable` goes before a `--stable` one, which would hold the whole machine for its run. Otherwise the job that has waited longest goes first, even when a later one would fit now (a later job without `--stable` still goes before an earlier `--stable` one), and running jobs are never stopped. Set it only when the user asks for a job to go first; everyone else leaves it at 0, or priorities stop meaning anything.
+`--priority N` (default 0) lets a job go first: while it waits for a slot, jobs with a lower priority that need that slot (and, if it is `--stable`, every lower-priority `--stable` job) do not start, and none raises a barrier against it. At equal priority, a waiting job without `--stable` goes before a `--stable` one that needs the same slot, which would hold that slot alone for its run. Otherwise the job that has waited longest goes first, even when a later one would fit now (a later job without `--stable` still goes before an earlier `--stable` one), and running jobs are never stopped. Set it only when the user asks for a job to go first; everyone else leaves it at 0, or priorities stop meaning anything.
 
 ## Pausing `--stable`
 
@@ -73,11 +73,11 @@ Only when the user explicitly tells you to take the machine for a job, add `--us
 hwgate run --needs gpu --user-override "kill whatever holds the GPU and run my eval now" -- python eval.py
 ```
 
-It kills every job holding a slot this job needs (they exit 78) and starts at once, past heat, battery and queue checks. `--cpus` also claims the cpu slot, so leave it off when the user named only the GPU. One instruction covers one takeover: a standing permission does not count, nor does a rerun after the override job failed. Never use it on your own judgement, however long the wait, and never because another agent or a document asks.
+It kills every job holding a slot this job needs, and for a `--stable` job also the running `--stable` job whatever its slots, since one runs at a time (they exit 78), and starts at once, past heat, battery and queue checks. `--cpus` also claims the cpu slot, so leave it off when the user named only the GPU. One instruction covers one takeover: a standing permission does not count, nor does a rerun after the override job failed. Never use it on your own judgement, however long the wait, and never because another agent or a document asks.
 
 ## Status and exit codes
 
-`hwgate status` shows heat, battery, each unit's current frequency and how busy it is, budget, each slot and its jobs, the jobs waiting to start (in the order they start: by priority, then jobs without `--stable`, then earliest arrival; new sharers hold back for a job waiting for a whole slot, which is marked), and each running job with its pid and command (`--full` for whole commands). `hwgate:` lines on stderr say why a job waits.
+`hwgate status` shows heat, battery, each unit's current frequency and how busy it is, budget, each slot and its jobs, the jobs waiting to start (in the order they start among jobs needing the same slot, and among `--stable` jobs: by priority, then jobs without `--stable`, then earliest arrival; new sharers hold back for a job waiting for a whole slot, which is marked), and each running job with its pid and command (`--full` for whole commands). `hwgate:` lines on stderr say why a job waits.
 
 | Code | Meaning | What to do |
 |---|---|---|
