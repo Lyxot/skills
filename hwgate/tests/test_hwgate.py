@@ -118,7 +118,8 @@ def gate(tmp_path):
         names = set()
         for lease in leases.glob("*.json") if leases.exists() else ():
             try:
-                if "pgid" in json.loads(lease.read_text()):
+                # The full record, written once the job's start time and deadline are known.
+                if "thermal_at_start" in json.loads(lease.read_text()):
                     names.add(lease.name)
             except (OSError, ValueError):
                 pass
@@ -1972,7 +1973,7 @@ def test_status_runs_nothing_external_while_holding_the_admit_lock(monkeypatch, 
         holder.kill()
         holder.wait()
     assert "budget: 12/12 cores declared" in capsys.readouterr().out
-    assert asked == [True]
+    assert asked and all(asked)
 
 
 @pytest.mark.parametrize("recorded, now, reaped", [
@@ -2327,3 +2328,263 @@ def test_status_reports_the_current_frequency(gate, tmp_path):
     freq.write_text(json.dumps({"gpu": [1000, 0.5], "cpu": [0, 0]}))
     status = gate("status", HWGATE_FORCE_FREQ=freq).stdout
     assert "frequency now: cpu idle; gpu 1000 MHz, 50% busy" in status, status
+
+
+def test_mem_size_reads_binary_units_and_a_bare_number_as_gib():
+    hw = load_hwgate()
+    assert [hw.mem_size(t) for t in ("24G", "24GB", "24GiB", "512M", "1.5T", "8")] == [
+        24 << 30, 24 << 30, 24 << 30, 512 << 20, 3 << 39, 8 << 30]
+    for bad in ("0", "2X", "-1G", "G", "24B", "0.5M", "0.0000001M", "1" + "0" * 400 + "G"):
+        with pytest.raises(hw.argparse.ArgumentTypeError):
+            hw.mem_size(bad)
+
+
+def test_memory_counts_free_cache_and_purgeable_pages_as_available(monkeypatch):
+    hw = load_hwgate()
+    monkeypatch.delenv("HWGATE_FORCE_MEMORY", raising=False)
+    monkeypatch.setattr(hw, "vm_counts", lambda: (64 << 30, 16384, {
+        "free": 100000, "file": 300000, "purgeable": 50000, "app": 250000, "compressed": 3 << 30}))
+    # Purgeable app memory is already available, so only the rest, and the compressor's RAM, is left for swap to free.
+    assert hw.memory() == (64 << 30, (100000 + 300000 + 50000) * 16384, (250000 - 50000) * 16384 + (3 << 30))
+
+
+def activity_monitor_available():
+    """Total less wired, app and compressed memory, from vm_stat."""
+    out = subprocess.run(["vm_stat"], capture_output=True, text=True, check=True).stdout
+    page = int(re.search(r"page size of (\d+) bytes", out).group(1))
+    pages = {name: int(re.search(r"^{}:\s+(\d+)\.".format(re.escape(name)), out, re.M).group(1))
+             for name in ("Pages wired down", "Anonymous pages", "Pages purgeable", "Pages occupied by compressor")}
+    total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout)
+    return total - (pages["Pages wired down"] + pages["Anonymous pages"] - pages["Pages purgeable"]
+                    + pages["Pages occupied by compressor"]) * page
+
+
+@pytest.mark.parametrize("python", [[sys.executable], ["arch", "-x86_64", "/usr/bin/python3"]], ids=["native", "rosetta"])
+def test_memory_read_by_sysctl_agrees_with_activity_monitor(python):
+    probe = "import importlib.machinery as m, importlib.util as u; l = m.SourceFileLoader('h', {!r}); " \
+            "h = u.module_from_spec(u.spec_from_loader('h', l)); l.exec_module(h); print(*h.memory())".format(str(HWGATE))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HWGATE_")}
+    before = activity_monitor_available()
+    result = subprocess.run(python + ["-c", probe], capture_output=True, text=True, env=env)
+    after = activity_monitor_available()
+    if python[0] == "arch" and subprocess.run(python + ["-c", "pass"], capture_output=True).returncode:
+        pytest.skip("no Rosetta Python here")
+    assert result.returncode == 0, result.stderr
+    total, available, compressible = map(int, result.stdout.split())
+    assert total == int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout)
+    # Two slightly different definitions, read a moment apart on a busy machine.
+    assert min(before, after) - (2 << 30) <= available <= max(before, after) + (2 << 30)
+    out = subprocess.run(["vm_stat"], capture_output=True, text=True, check=True).stdout
+    page = int(re.search(r"page size of (\d+) bytes", out).group(1))
+    app = (int(re.search(r"^Anonymous pages:\s+(\d+)\.", out, re.M).group(1))
+           - int(re.search(r"^Pages purgeable:\s+(\d+)\.", out, re.M).group(1))) * page
+    compressor = int(re.search(r"^Pages occupied by compressor:\s+(\d+)\.", out, re.M).group(1)) * page
+    assert abs(compressible - app - compressor) < 4 << 30
+
+
+def test_memory_room_keeps_a_claim_reserved_when_its_job_frees_between_readings(monkeypatch):
+    hw = load_hwgate()
+    readings = iter([{7: 25 << 30}, {7: 0}])  # freed between the two footprint passes
+    monkeypatch.setattr(hw, "footprints", lambda leases: next(readings))
+    monkeypatch.setattr(hw, "memory", lambda: (64 << 30, 40 << 30, 64 << 30))
+    available, allowance, unspent, ceiling = hw.memory_room([{"pgid": 7, "mem": 30 << 30}])
+    assert (available, allowance, unspent, ceiling) == (40 << 30, 8 << 30, 30 << 30, (40 + 8 + 25) << 30)
+
+
+def test_a_lease_caught_mid_rewrite_keeps_every_mem_job_waiting(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    torn = tmp_path / "4242-torn.json"
+    torn.write_text('{"cpus": 1, "slots": ["cpu"], "mem": 3')  # read while the job rewrites it in place
+    monkeypatch.setattr(hw, "footprints", lambda leases: {})
+    monkeypatch.setattr(hw, "memory", lambda: (64 << 30, 40 << 30, 64 << 30))
+    room = hw.memory_room([hw.read_lease(str(torn))])
+    available, allowance, unspent, _ = room
+    assert unspent > available + allowance
+    # Its claim is unknown, so even a claim beyond the whole machine waits instead of exiting 81.
+    assert hw.never_fits(100 << 30, room) is None
+
+
+def test_memory_room_reserves_a_whole_claim_for_a_job_not_yet_started(monkeypatch):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "footprints", lambda leases: {7: 25 << 30})
+    monkeypatch.setattr(hw, "memory", lambda: (64 << 30, 40 << 30, 64 << 30))
+    # Admitted a moment ago, so its lease names no group yet; an unrelated job uses 25 GiB.
+    _, _, unspent, ceiling = hw.memory_room([{"mem": 30 << 30}, {"pgid": 7, "mem": 0, "within": None}])
+    assert unspent == 30 << 30
+    # It may already be allocating, so all it claimed counts as what its exit could free.
+    assert ceiling == (40 + 8 + 25 + 30) << 30
+
+
+def test_group_footprint_counts_every_process_in_the_group():
+    hw = load_hwgate()
+    job = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; b = bytearray(300 << 20);"
+                            " subprocess.Popen([sys.executable, '-c', 'b = bytearray(200 << 20); import time;"
+                            " time.sleep(30)']); print(flush=True); time.sleep(30)"],
+                           start_new_session=True, stdout=subprocess.PIPE, text=True)
+    try:
+        job.stdout.readline()
+        until = time.time() + 10
+        while hw.group_footprint(job.pid) < 480 << 20 and time.time() < until:
+            time.sleep(0.1)
+        assert 480 << 20 <= hw.group_footprint(job.pid) < 700 << 20
+    finally:
+        os.killpg(job.pid, signal.SIGKILL)
+        job.wait()
+
+
+@pytest.mark.parametrize("memory, claim, rc", [
+    ("64,40", "48G", 0), ("64,40", "48.5G", 81),  # 8 GiB allowance
+    ("20,10", "14G", 0), ("20,10", "14.5G", 81),  # 20% of RAM caps it at 4 GiB
+    ("64,2,1", "3G", 0), ("64,2,1", "3.5G", 81),  # only 1 GiB of app memory could be compressed; the rest is wired
+])
+def test_a_mem_job_starts_within_available_plus_allowance_and_is_refused_beyond(gate, memory, claim, rc):
+    result = gate("run", "--needs", "cpu", "--cpus", "1", "--mem", claim, "--max-wait", "2", "--", "echo", "ran",
+                  HWGATE_FORCE_MEMORY=memory)
+    assert result.returncode == rc, result.stderr
+    assert ("ran" in result.stdout) == (rc == 0)
+    assert ("cannot fit" in result.stderr) == (rc == 81)
+
+
+def test_a_mem_job_waits_for_a_running_jobs_claim_and_starts_once_it_exits(gate):
+    holder = gate.background("run", "--needs", "cpu", "--cpus", "1", "--mem", "30G", "--", "sleep", "60",
+                             HWGATE_FORCE_MEMORY="64,40")
+    # The holder has allocated almost nothing yet, but its claim is still kept free for it.
+    result = gate("run", "--needs", "cpu", "--cpus", "1", "--mem", "20G", "--max-wait", "2", "--", "echo", "ran",
+                  HWGATE_FORCE_MEMORY="64,40")
+    assert result.returncode == 75, result.stderr
+    assert "memory: needs 20.0 GiB, 18.0 GiB free for it" in result.stderr
+    waiter = subprocess.Popen([sys.executable, str(HWGATE), "run", "--needs", "cpu", "--cpus", "1", "--mem", "20G",
+                               "--max-wait", "30", "--", "echo", "ran"], env=gate.environ(HWGATE_FORCE_MEMORY="64,40"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for_status(gate, "memory: needs 20.0 GiB")
+    holder.terminate()
+    out, err = waiter.communicate(timeout=40)
+    assert waiter.returncode == 0 and "ran" in out, err
+
+
+@pytest.mark.parametrize("claim", [["--mem", "1G"], []], ids=["claimed", "unclaimed"])
+def test_a_running_jobs_allocation_counts_against_its_claim_and_frees_on_exit(gate, claim):
+    gate.background("run", "--needs", "cpu", "--cpus", "1", *claim, "--", sys.executable, "-c",
+                    "import time; b = bytearray(b'x') * (600 << 20); time.sleep(60)", HWGATE_FORCE_MEMORY="64,10")
+    wait_for_status(gate, "use 0.6 GiB", deadline=20)
+    # 10 GiB available and 8 GiB of allowance fall short of 18.4 GiB; the running job's 0.6 GiB makes up the rest.
+    result = gate("run", "--needs", "gpu", "--mem", "18.4G", "--max-wait", "2", "--", "echo", "ran",
+                  HWGATE_FORCE_MEMORY="64,10")
+    assert result.returncode == 75, result.stderr
+    assert "memory: needs 18.4 GiB" in result.stderr
+    # Only the 0.4 GiB of its claim the job has not yet allocated stays reserved for it.
+    result = gate("run", "--needs", "gpu", "--mem", "17.3G" if claim else "17.9G", "--max-wait", "2", "--", "echo",
+                  "ran", HWGATE_FORCE_MEMORY="64,10")
+    assert result.returncode == 0 and "ran" in result.stdout, result.stderr
+
+
+def test_a_claim_that_stops_fitting_while_waiting_on_heat_is_refused(gate, tmp_path):
+    reading = tmp_path / "memory"
+    reading.write_text("64,40")
+    waiter = subprocess.Popen([sys.executable, str(HWGATE), "run", "--needs", "gpu", "--stable", "--mem", "45G",
+                               "--max-wait", "30", "--", "echo", "ran"],
+                              env=gate.environ(HWGATE_FORCE_MEMORY=reading, HWGATE_FORCE_THERMAL=1),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for_status(gate, "thermal state is fair")  # waiting on heat, past its first memory check
+    reading.write_text("64,10")  # something outside hwgate took the memory
+    out, err = waiter.communicate(timeout=30)
+    assert waiter.returncode == 81 and "cannot fit" in err, err
+
+
+@pytest.mark.parametrize("scrub", [False, True], ids=["inherited-env", "scrubbed-env"])
+def test_a_nested_jobs_allocation_counts_towards_its_parents_claim(gate, scrub):
+    # Scrubbed, only the ledger knows the inner job runs inside the outer one.
+    env = "{k: v for k, v in os.environ.items() if not k.startswith('HWGATE_HELD')}" if scrub else "os.environ"
+    inner = ("import os, subprocess, sys; subprocess.run([sys.executable, {!r}, 'run', '--needs', 'gpu', '--',"
+             " sys.executable, '-c', 'import time; b = bytearray(b\"x\") * (600 << 20); time.sleep(60)'], env={})"
+             .format(str(HWGATE), env))
+    gate.background("run", "--needs", "cpu", "--cpus", "1", "--mem", "1G", "--", sys.executable, "-c", inner,
+                    HWGATE_FORCE_MEMORY="64,10")
+    wait_for_status(gate, "use 0.6 GiB", deadline=20)
+    # The 0.6 GiB the nested job allocated is the parent's, so only 0.4 GiB of its claim stays reserved.
+    result = gate("run", "--needs", "cpu", "--cpus", "1", "--mem", "17.3G", "--max-wait", "2", "--", "echo", "ran",
+                  HWGATE_FORCE_MEMORY="64,10")
+    assert result.returncode == 0 and "ran" in result.stdout, result.stderr
+
+
+def test_a_claim_that_could_never_fit_is_refused_while_stable_jobs_are_paused(gate):
+    assert gate("pause-stable", "--reason", "test").returncode == 0
+    result = gate("run", "--needs", "gpu", "--stable", "--mem", "500G", "--max-wait", "5", "--", "echo", "ran",
+                  HWGATE_FORCE_MEMORY="64,40")
+    assert result.returncode == 81 and "cannot fit" in result.stderr, result.stderr
+
+
+def test_a_claim_that_could_never_fit_is_refused_even_while_its_slot_is_full(gate):
+    for _ in range(3):
+        gate.background("run", "--needs", "gpu", "--", "sleep", "60")
+    result = gate("run", "--needs", "gpu", "--mem", "500G", "--max-wait", "5", "--", "echo", "ran",
+                  HWGATE_FORCE_MEMORY="64,40")
+    assert result.returncode == 81 and "cannot fit" in result.stderr, result.stderr
+
+
+def test_status_keeps_a_memory_waiters_figures_current(gate, tmp_path):
+    reading = tmp_path / "memory"
+    reading.write_text("64,40")
+    gate.background("run", "--needs", "cpu", "--cpus", "1", "--mem", "30G", "--", "sleep", "60",
+                    HWGATE_FORCE_MEMORY=reading)
+    waiter = subprocess.Popen([sys.executable, str(HWGATE), "run", "--needs", "cpu", "--cpus", "1", "--mem", "20G",
+                               "--max-wait", "30", "--", "true"], env=gate.environ(HWGATE_FORCE_MEMORY=reading),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for_status(gate, "needs 20.0 GiB, 18.0 GiB free for it")
+        reading.write_text("64,41")  # same reason, new figures
+        wait_for_status(gate, "needs 20.0 GiB, 19.0 GiB free for it")
+    finally:
+        waiter.kill()
+        waiter.wait()
+
+
+def test_an_earlier_mem_waiter_keeps_its_claim_free_from_later_mem_jobs_on_other_slots(gate):
+    gate.background("run", "--needs", "cpu", "--cpus", "1", "--mem", "30G", "--", "sleep", "60",
+                    HWGATE_FORCE_MEMORY="64,40")
+    waiter = subprocess.Popen([sys.executable, str(HWGATE), "run", "--needs", "cpu", "--cpus", "1", "--mem", "20G",
+                               "--max-wait", "30", "--", "true"], env=gate.environ(HWGATE_FORCE_MEMORY="64,40"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for_status(gate, "memory: needs 20.0 GiB")
+        # 10 GiB fits in the 18 GiB spare, but not beside the 20 GiB the earlier waiter claims.
+        later = gate("run", "--needs", "gpu", "--mem", "10G", "--max-wait", "2", "--", "echo", "ran",
+                     HWGATE_FORCE_MEMORY="64,40")
+        assert later.returncode == 75, later.stderr
+        assert "20.0 GiB claimed by --mem jobs waiting ahead" in later.stderr
+        unclaimed = gate("run", "--needs", "gpu", "--max-wait", "2", "--", "echo", "ran", HWGATE_FORCE_MEMORY="64,40")
+        assert unclaimed.returncode == 0 and "ran" in unclaimed.stdout, unclaimed.stderr
+    finally:
+        waiter.kill()
+        waiter.wait()
+
+
+@pytest.mark.parametrize("inner_needs, memory, scrub", [
+    ("cpu", "64,40", False), ("gpu", "64,40", False), ("gpu", "unreadable", False), ("gpu", "64,40", True)],
+    ids=["held-slot", "another-slot", "unreadable", "scrubbed-env"])
+def test_a_mem_claim_inside_another_job_is_neither_checked_nor_counted(gate, inner_needs, memory, scrub):
+    # The inner job reports status from inside its own run, so its lease is live while status reads it.
+    # Scrubbed, only the ledger knows it runs inside the outer job, which launched it at once.
+    env = "{k: v for k, v in os.environ.items() if not k.startswith('HWGATE_HELD')}" if scrub else "os.environ"
+    inner = "import os, subprocess, sys; sys.exit(subprocess.run([sys.executable, {0!r}, 'run', '--needs', {1!r}," \
+            " '--mem', '500G', '--', sys.executable, {0!r}, 'status'], env={2}).returncode)".format(
+                str(HWGATE), inner_needs, env)
+    result = gate("run", "--needs", "cpu", "--cpus", "1", "--", sys.executable, "-c", inner, HWGATE_FORCE_MEMORY=memory)
+    assert result.returncode == 0 and "budget:" in result.stdout, result.stderr
+    assert "--mem is not checked for a job inside another gated job" in result.stderr
+    assert "jobs claim 0.0 GiB" in result.stdout or memory == "unreadable"
+
+
+def test_an_unreadable_memory_reading_keeps_a_mem_job_waiting(gate):
+    result = gate("run", "--needs", "cpu", "--cpus", "1", "--mem", "1G", "--max-wait", "1", "--", "echo", "ran",
+                  HWGATE_FORCE_MEMORY="unreadable")
+    assert result.returncode == 75 and "ran" not in result.stdout, result.stderr
+    assert "cannot read memory use" in result.stderr
+
+
+def test_status_shows_memory_and_each_jobs_claim_and_use(gate):
+    gate.background("run", "--needs", "cpu", "--cpus", "1", "--mem", "30G", "--", "sleep", "60",
+                    HWGATE_FORCE_MEMORY="64,40")
+    status = gate("status", HWGATE_FORCE_MEMORY="64,40").stdout
+    assert "memory: 40.0 GiB of 64.0 GiB available, plus 8.0 GiB of swap allowance for --mem jobs; jobs claim 30.0 GiB" in status
+    assert re.search(r"shares cpu, 1 cores, claims 30\.0 GiB, using \d+\.\d GiB", status), status

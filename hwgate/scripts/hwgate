@@ -17,6 +17,18 @@ wait until it is back to BATTERY_RESUME. On power with the battery holding its
 level (a charge limit, or charging paused), nothing waits. Running jobs are not
 stopped.
 
+Memory, for a job that claims it with --mem: it starts only while the claim fits
+in available memory (free pages, file cache and purgeable memory) plus a swap and compression allowance
+(MEM_ALLOWANCE, at most MEM_ALLOWANCE_SHARE of RAM and never more than the app
+memory compression and swap could free; wired GPU memory cannot be), less what running jobs
+claimed but have not yet allocated and what --mem jobs waiting ahead of it
+claim, in queue order (priority, then jobs without --stable, then arrival). A
+claim that would not fit even once every running hwgate job had exited is
+refused with exit 81. Jobs without --mem, jobs inside another gated job (whose
+memory counts towards that job's claim) and --user-override are not checked.
+Memory macOS has compressed counts at its full size, so a job whose pages are
+compressed reads as having spent that much of its claim.
+
 --user-override INSTRUCTION is the user's way past all of this, and only the
 user's: an agent passes it only when the user explicitly told it to take the
 machine for that job, with their words verbatim; a standing permission does not
@@ -155,6 +167,7 @@ EXIT_LOW_BATTERY = 77
 EXIT_PREEMPTED = 78
 EXIT_UNQUALIFIED = 79
 EXIT_KILLED = 80
+EXIT_NO_MEMORY = 81
 # Next to a lease: why its job was killed, a --user-override instruction or a kill reason in JSON.
 PREEMPTED = ".preempted"
 # Held by the one running --stable job, beside its slots.
@@ -178,6 +191,10 @@ BATTERY_RESUME = 50.0
 # Milliamps out of the battery, while plugged in, that count as draining. A battery held at its
 # charge limit reads a few tens either side of zero (-17 seen); an adapter too weak for the load, hundreds.
 BATTERY_DRAIN_MA = 200
+# Overcommit that memory compression and swap may absorb for a --mem job: this much, at most this share of RAM.
+MEM_ALLOWANCE = 8 << 30
+MEM_ALLOWANCE_SHARE = 0.20
+UNREADABLE_MEM = 1 << 50
 ADMIT_WAIT = 10.0
 # A wait whose reason has not changed is repeated this often, so a long one does not look hung.
 WAIT_REMINDER = 60.0
@@ -438,6 +455,156 @@ def battery_hold(reading, record=True):
         return "battery at {:.0f}% and draining; jobs are refused below {:.0f}% until the Mac is on power".format(
             level, BATTERY_MIN), True
     return None, False
+
+
+class NeverFits(str):
+    """A refusal that no amount of waiting clears."""
+
+
+def gib(n):
+    return "{:.1f} GiB".format(n / 2**30)
+
+
+def mem_size(text):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([mgt](?:i?b)?)?", text.strip(), re.I)
+    try:
+        size = int(float(m.group(1)) * {"m": 2**20, "g": 2**30, "t": 2**40}[(m.group(2) or "g")[0].lower()]) if m else 0
+    except OverflowError:
+        size = 0
+    if size < 2**20:
+        raise argparse.ArgumentTypeError("--mem takes a size of at least 1M, such as 24G or 512M; a bare number is GiB")
+    return size
+
+
+_libc = None
+
+
+def vm_counts():
+    """(total bytes, kernel page size, page counts plus the compressor's RAM in bytes as "compressed") by sysctl.
+
+    Not host_statistics64, which macOS rate-limits to cached answers for ordinary processes; no
+    subprocess, since it is read under the admit lock; and the kernel's page size, which a Rosetta
+    process's own page size is not.
+    """
+    global _libc
+    if _libc is None:
+        _libc = ctypes.CDLL(None)
+
+    def read(name):
+        value, size = ctypes.c_uint64(0), ctypes.c_size_t(8)
+        if _libc.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
+            raise OSError("{} is unreadable".format(name))
+        return value.value if size.value == 8 else ctypes.c_uint32.from_buffer(value).value
+
+    compressed = read("vm.compressor_bytes_used")
+
+    # Speculative read-ahead is left out: it may already be inside the file-cache count.
+    pages = {kind: read("vm.page_{}_count".format(name)) for kind, name in (
+        ("free", "free"), ("file", "pageable_external"), ("purgeable", "purgeable"), ("app", "pageable_internal"))}
+    return read("hw.memsize"), ctypes.c_size_t.in_dll(_libc, "vm_kernel_page_size").value, dict(pages, compressed=compressed)
+
+
+def memory():
+    """(total, available, compressible) bytes. Available is what new work can take without compressing
+    or swapping: free pages, file cache and purgeable memory, close to Activity Monitor's figure.
+    Compressible is what compression and swap could make room from: pageable app memory and the RAM
+    the compressor already holds; wired memory, which GPU allocations are, is not."""
+    forced = os.environ.get("HWGATE_FORCE_MEMORY")
+    if forced is not None:
+        # Tests pass "<total GiB>,<available GiB>[,<compressible GiB>]", or a file path so the reading can change mid-wait.
+        if os.sep in forced:
+            with open(forced) as f:
+                forced = f.read().strip()
+        values = [int(float(x) * 2**30) for x in forced.split(",")]
+        return values[0], values[1], values[2] if len(values) > 2 else values[0]
+    total, page, pages = vm_counts()
+    available = pages["free"] + pages["file"] + pages["purgeable"]
+    return total, min(total, available * page), max(0, pages["app"] - pages["purgeable"]) * page + pages["compressed"]
+
+
+def mem_allowance(total, compressible):
+    """Overcommit swap and compression may absorb; never more than the app memory they could free up."""
+    return min(MEM_ALLOWANCE, int(total * MEM_ALLOWANCE_SHARE), compressible)
+
+
+_libproc = None
+
+
+def group_footprint(pgid):
+    """A process group's physical footprint in bytes, Metal allocations included; 0 when unreadable."""
+    global _libproc
+    try:
+        if _libproc is None:
+            _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        pids = (ctypes.c_int * 4096)()
+        count = _libproc.proc_listpids(2, pgid, pids, ctypes.sizeof(pids)) // ctypes.sizeof(ctypes.c_int)  # PROC_PGRP_ONLY
+        total = 0
+        for pid in pids[:max(0, count)]:
+            usage = (ctypes.c_uint64 * 32)()
+            # RUSAGE_INFO_V0: a 16-byte uuid, then user and system time, two wakeup counts,
+            # pageins, wired and resident size, and the physical footprint.
+            if pid > 0 and _libproc.proc_pid_rusage(pid, 0, usage) == 0:
+                total += usage[9]
+        return total
+    except (OSError, AttributeError):
+        return 0
+
+
+def memory_room(leases):
+    """(available, allowance, unspent claims, ceiling) for a --mem decision.
+
+    The ceiling refuses only when certain: it keeps the whole allowance beside what running jobs' exits
+    would free, though some of that memory may be what the allowance counts on, since a job's wired and
+    pageable shares cannot be told apart; a doubtful claim waits instead of being refused.
+
+    Footprints are read on both sides of the machine-wide reading, since jobs keep allocating and
+    freeing: the smaller one is kept reserved and the larger one counts as what exits could free, so
+    a change in between makes a job wait rather than be admitted into memory still owed or refused.
+    A nested job (one whose lease names the group it runs within) counts towards its parent's claim.
+    """
+    before = footprints(leases)
+    total, available, compressible = memory()
+    after = footprints(leases)
+    low = {g: min(v, after.get(g, v)) for g, v in before.items()}
+    high = {g: max(before.get(g, 0), after.get(g, 0)) for g in set(before) | set(after)}
+    # A job admitted but not yet named by its group may already be allocating: its claim is what it could free.
+    starting = sum(lease["mem"] for lease in leases if not isinstance(lease.get("pgid"), int))
+
+    def tree(lease):
+        group = lease.get("pgid")
+        if not isinstance(group, int):
+            return 0  # admitted, not started: nothing allocated yet
+        return low.get(group, 0) + sum(low.get(l.get("pgid"), 0) for l in leases
+                                       if l.get("within") == group and l.get("pgid") != group)
+
+    unspent = sum(max(0, lease["mem"] - tree(lease)) for lease in leases if lease["mem"])
+    allowance = mem_allowance(total, compressible)
+    return available, allowance, unspent, available + allowance + sum(high.values()) + starting
+
+
+def never_fits(mem, room):
+    available, allowance, _, ceiling = room
+    if mem <= ceiling:
+        return None
+    return NeverFits("--mem {} cannot fit: {} available, {} of swap allowance and what running hwgate jobs use come"
+                     " to {}; free memory outside hwgate or claim less".format(
+                         gib(mem), gib(available), gib(allowance), gib(ceiling)))
+
+
+def hopeless_claim(mem):
+    """The refusal for a claim that cannot fit even once every running job exits; None when it could, or when unreadable."""
+    with admit_lock(timeout=1.0) as locked:
+        if not locked:
+            return None
+        try:
+            return never_fits(mem, memory_room(scan_leases()))
+        except Exception:
+            return None
+
+
+def footprints(leases):
+    """Footprint per job process group; a nested job's extra-cores lease shares its parent's group, counted once."""
+    return {pgid: group_footprint(pgid) for pgid in {l["pgid"] for l in leases if isinstance(l.get("pgid"), int)}}
 
 
 def dvfs_tables():
@@ -1114,7 +1281,7 @@ def admit_lock(timeout=ADMIT_WAIT):
             log(message)
 
 
-def new_lease(cpus, slots, shared):
+def new_lease(cpus, slots, shared, mem=0):
     """Create this job's reservation, locked, and return (fd, path).
 
     The name is unique rather than the wrapper's pid: a pid names a job only
@@ -1127,7 +1294,7 @@ def new_lease(cpus, slots, shared):
     # What other jobs read about this one goes in now, not with the rest of the record
     # once the job starts: the admit lock is released in between, and a seat this
     # lease does not yet claim would be handed to someone else.
-    write_lease(fd, {"cpus": cpus, "slots": sorted(slots), "shared": sorted(shared),
+    write_lease(fd, {"cpus": cpus, "slots": sorted(slots), "shared": sorted(shared), "mem": mem,
                      "started": time.time()})
     return fd, path
 
@@ -1148,8 +1315,10 @@ def read_lease(path):
         # An empty list is not that case: a nested job's extra charge claims no seat.
         lease["slots"] = list(lease["slots"]) if "slots" in lease else list(SLOTS)
         lease["shared"] = list(lease.get("shared", lease["slots"]))
+        lease["mem"] = max(0, int(lease.get("mem", 0)))
     except (OSError, ValueError, TypeError, KeyError):
-        lease = {"cpus": cpu_budget(), "slots": list(SLOTS), "shared": list(SLOTS),
+        # A claim too large to fit, so a --mem job waits out the torn read too.
+        lease = {"cpus": cpu_budget(), "slots": list(SLOTS), "shared": list(SLOTS), "mem": UNREADABLE_MEM,
                  "cmd": "(unreadable lease)"}
     lease["path"] = path
     return lease
@@ -1436,8 +1605,22 @@ def kill_jobs(victims, marker, who, record):
         kill_group(lease["pgid"], signal.SIGKILL)
 
 
-def try_admit(requested, want, held, stable, barriers, override=False, priority=0, since=None):
-    """One attempt. Returns (slot fds, (lease fd, path), shared slots, refusal).
+def goes_first(waiter, priority, stable, since):
+    """Why a waiting job starts before this one, or None if it does not."""
+    if waiter.get("priority", 0) != priority:
+        if waiter.get("priority", 0) > priority:
+            return "pid {} has priority {} and goes first".format(waiter.get("pid"), waiter.get("priority"))
+        return None
+    # A --stable job holds its slots alone for its whole run; quick shared work goes first.
+    if bool(waiter.get("stable")) != stable:
+        return "pid {} is waiting without --stable and goes first".format(waiter.get("pid")) if stable else None
+    if (waiter.get("since", 0), waiter.get("pid", 0)) < (time.time() if since is None else since, os.getpid()):
+        return "pid {} has waited longer and goes first".format(waiter.get("pid"))
+    return None
+
+
+def try_admit(requested, want, held, stable, barriers, override=False, priority=0, since=None, mem=0):
+    """One attempt. Returns (slot fds, (lease fd, path, enclosing job's group or None), shared slots, refusal).
 
     Every refusal leaves through refuse(), so no path can keep a barrier it is no
     longer owed.
@@ -1462,32 +1645,39 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
         # it may be waiting on this job's own parent. The cost is that a parent starting
         # sharers back to back can keep a waiter out for as long as it runs.
         nested = bool(held) or inside_gated_job(leases)
+        # A nested job could be waiting on memory its own parent holds: never held back, and its claim not kept.
+        mem = 0 if nested else mem
+        if mem:
+            try:
+                available, allowance, unspent, ceiling = room = memory_room(leases)
+            except Exception as e:
+                return refuse("cannot read memory use ({}); a --mem job waits until it can".format(e))
+            # Before anything this job could wait on, so a hopeless claim never sits queued holding back others.
+            hopeless = never_fits(mem, room)
+            if hopeless:
+                return refuse(hopeless)
         # Under the lock, so no --stable job starts once pause-stable has returned.
         pause = stable_pause()
         if pause and stable and not override:
             return refuse(pause_text(pause))
+        # Memory claimed by --mem jobs waiting ahead of this one, kept free for them whatever slots they need.
+        ahead_mem = 0
         if not override and not nested:
+            # A lease is named after its wrapper's pid; a job admitted a moment ago may still be listed as waiting.
+            admitted = {os.path.basename(lease["path"]).split("-")[0] for lease in leases}
             for waiter in read_queue():
                 # Checked before any barrier is raised, so a refusal here drops this job's barriers.
                 # A paused --stable waiter cannot start, so it holds no one back.
-                # --stable jobs also queue behind each other, whatever slots they claim: one runs at a time.
-                competes = set(waiter.get("needs", ())) & need or (stable and waiter.get("stable"))
-                if waiter.get("pid") == os.getpid() or not competes or (
+                if waiter.get("pid") == os.getpid() or str(waiter.get("pid")) in admitted or (
                         pause and waiter.get("stable") and not waiter.get("override")):
                     continue
-                if waiter.get("priority", 0) != priority:
-                    if waiter.get("priority", 0) > priority:
-                        return refuse("pid {} has priority {} and goes first".format(
-                            waiter.get("pid"), waiter.get("priority")))
+                first = goes_first(waiter, priority, stable, since)
+                if first is None:
                     continue
-                # A --stable job holds its slots alone for its whole run; quick shared work goes first.
-                if bool(waiter.get("stable")) != stable:
-                    if stable:
-                        return refuse("pid {} is waiting without --stable and goes first".format(waiter.get("pid")))
-                    continue
-                if (waiter.get("since", 0), waiter.get("pid", 0)) < (time.time() if since is None else since,
-                                                                       os.getpid()):
-                    return refuse("pid {} has waited longer and goes first".format(waiter.get("pid")))
+                # --stable jobs also queue behind each other, whatever slots they claim: one runs at a time.
+                if set(waiter.get("needs", ())) & need or (stable and waiter.get("stable")):
+                    return refuse(first)
+                ahead_mem += waiter.get("mem", 0) if mem else 0
         used_cpus = sum(lease["cpus"] for lease in leases)
         # A job taking the cpu slot whole is answered by the lock below, never the budget:
         # only a lock refusal raises its barrier, and without one sharers declaring cores
@@ -1505,6 +1695,15 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
             holder = barrier_holder(slot)
             if holder:
                 return refuse("{} is waiting for the whole {} slot and goes first".format(holder, slot))
+        if mem:
+            spare = available + allowance - unspent - ahead_mem
+            if unspent >= UNREADABLE_MEM:
+                return refuse("memory: a running job's lease is being rewritten; its claim is unknown")
+            if mem > spare:
+                return refuse("memory: needs {}, {} free for it ({} available + {} swap allowance{}{})".format(
+                    gib(mem), gib(max(0, spare)), gib(available), gib(allowance),
+                    " - {} claimed by running jobs and not yet allocated".format(gib(unspent)) if unspent else "",
+                    " - {} claimed by --mem jobs waiting ahead".format(gib(ahead_mem)) if ahead_mem else ""))
         fds = {}
         if stable:
             fd = try_lock(STABLE_LOCK)
@@ -1529,8 +1728,9 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
         notice = sharing_notice(share, want, leases)
         if notice:
             log(notice)
-        lease_fd, lease = new_lease(want, [s for s in fds if s in SLOTS], share)
-        return fds, (lease_fd, lease), share, None
+        lease_fd, lease = new_lease(want, [s for s in fds if s in SLOTS], share, mem)
+        # The group a nested job runs within: its memory counts towards that job's claim.
+        return fds, (lease_fd, lease, os.getpgrp() if nested else None), share, None
 
 
 def too_hot_to_start(state, cooldown, warm_cooldown, stable):
@@ -1589,14 +1789,14 @@ def read_queue():
     return sorted(waiters, key=lambda w: w.get("since", 0))
 
 
-def acquire(requested, want, held, max_wait, stable, override=None, queued=None, priority=0):
+def acquire(requested, want, held, max_wait, stable, override=None, queued=None, priority=0, mem=0):
     start = time.time()
     delay = 1.0
     last_key, last_logged = None, 0.0
     barriers, handled = {}, set()
     record = dict(queued or {}, pid=os.getpid(), since=start, reason="starting",
                   needs=sorted(set(requested) - held), stable=stable,
-                  override=bool(override), priority=priority, ahead=False)
+                  override=bool(override), priority=priority, mem=mem, ahead=False)
     # Listed before the first attempt, so a later job that asks while this one is between attempts sees it.
     try:
         entry = queue_entry(record)
@@ -1624,17 +1824,31 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
                 # Held up by heat rather than by a sharer, so nothing is owed a
                 # barrier; try_admit keeps its own.
                 sync_barriers(barriers, set())
+                # try_admit is not reached, so a claim that can no longer fit is caught here instead.
+                hopeless = hopeless_claim(mem) if mem else None
+                if hopeless:
+                    log("refused, nothing was started: " + hopeless)
+                    sys.exit(EXIT_NO_MEMORY)
             else:
                 fds, lease_fd, share, reason = try_admit(
-                    requested, want, held, stable, barriers, override=bool(override), priority=priority, since=start)
+                    requested, want, held, stable, barriers, override=bool(override), priority=priority, since=start,
+                    mem=mem)
+                if isinstance(reason, NeverFits):
+                    log("refused, nothing was started: " + reason)
+                    sys.exit(EXIT_NO_MEMORY)
                 if reason is None:
                     return fds, lease_fd, share, state
             # Reasons carry running counters ("held ... for 668s"), which change every poll.
-            key = re.sub(r"\b\d+s\b", "", reason)
+            key = re.sub(r"\b\d+s\b|\d+\.\d GiB", "", reason)
             now = time.time()
             if key != last_key:
                 log("waiting: " + reason)
                 last_key, last_logged = key, now
+            elif now - last_logged >= WAIT_REMINDER:
+                log("still waiting after {:.0f}s: {}".format(now - start, reason))
+                last_logged = now
+            # Kept current for status even when only the figures in it changed.
+            if (reason, bool(barriers)) != (record["reason"], record["ahead"]):
                 record.update(reason=reason, ahead=bool(barriers))
                 try:
                     if entry is None:
@@ -1643,9 +1857,6 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
                         write_text(entry[0], json.dumps(record))
                 except OSError as e:
                     log("cannot list this job in the queue ({}); it still waits its turn".format(e))
-            elif now - last_logged >= WAIT_REMINDER:
-                log("still waiting after {:.0f}s: {}".format(now - start, reason))
-                last_logged = now
             waited = time.time() - start
             if max_wait and waited >= max_wait:
                 return None, None, None, state
@@ -1831,6 +2042,12 @@ def cmd_run(args):
                 if args.stable else ""))
         audit({"event": "override", "pid": os.getpid(), "instruction": override,
                "cmd": " ".join(command), "cwd": os.getcwd()})
+    mem = 0 if override is not None else args.mem or 0
+    # A job inside another could be waiting on memory its own parent holds, so it is neither checked nor counted.
+    if mem and inside_another_job(held):
+        log("--mem is not checked for a job inside another gated job, which could be waiting on its own parent;"
+            " claim the memory on the outermost job")
+        mem = 0
     if needs <= held:
         extra = max(0, want - held_cpus)
         env = declared_env(dict(os.environ), args)
@@ -1850,11 +2067,11 @@ def cmd_run(args):
 
     fds, lease, share, state = acquire(needs, want, held, args.max_wait, args.stable, override,
                                        queued={"cmd": " ".join(command), "cwd": os.getcwd()},
-                                       priority=args.priority)
+                                       priority=args.priority, mem=mem)
     if fds is None:
         log("gave up after waiting {}s; nothing was started".format(args.max_wait))
         return EXIT_GAVE_UP
-    lease_fd, lease_file = lease
+    lease_fd, lease_file, within = lease
     slots = [s for s in fds if s in SLOTS]
 
     env = declared_env(dict(os.environ), args)
@@ -1867,8 +2084,14 @@ def cmd_run(args):
     # really runs, even if this wrapper is killed.
     proc = subprocess.Popen(
         command, env=env, start_new_session=True, pass_fds=tuple(fds.values()) + (lease_fd,))
+    mem = 0 if within is not None else mem  # admission found it nested, so its claim is its parent's
+    # The group goes in at once, before ps is asked anything: a nested hwgate the job starts right away
+    # finds its parent by it, and a job allocating now is counted. Without a deadline nothing reaps it.
+    write_lease(lease_fd, {"wrapper_pid": os.getpid(), "child_pid": proc.pid, "pgid": proc.pid, "cmd": " ".join(command),
+                           "slots": sorted(slots), "shared": sorted(share), "cpus": want, "mem": mem, "within": within,
+                           "stable": args.stable, "started": time.time()})
     # Reaping needs the start time to tell this job from a recycled pid, so the
-    # record is useless until ps answers. The gap is the ps call, as it always was.
+    # deadline goes in only with it.
     info = {
         "wrapper_pid": os.getpid(),
         "child_pid": proc.pid,
@@ -1879,6 +2102,8 @@ def cmd_run(args):
         "slots": sorted(slots),
         "shared": sorted(share),
         "cpus": want,
+        "mem": mem,
+        "within": within,
         "thermal_at_start": THERMAL_NAMES.get(state, state),
         "stable": args.stable,
         "started": time.time(),
@@ -2070,12 +2295,21 @@ def cmd_status(args):
     with admit_lock(timeout=1.0) as locked:
         leases = scan_leases() if locked else None
     leases_known = leases is not None
+    using = footprints(leases or [])
     if not leases_known:
         print(paint("budget: unknown, another hwgate is holding the admission lock", "yellow"))
         leases = []
     else:
         # What declaring jobs hold, not what the machine is using.
         print("budget: {}/{} cores declared".format(sum(lease["cpus"] for lease in leases), cpu_budget()))
+        try:
+            total, available, compressible = memory()
+        except Exception as e:
+            print(paint("memory: unknown ({})".format(e), "yellow"))
+        else:
+            print("memory: {} of {} available, plus {} of swap allowance for --mem jobs; jobs claim {}, use {}".format(
+                gib(available), gib(total), gib(mem_allowance(total, compressible)), gib(sum(lease["mem"] for lease in leases if lease["mem"] != UNREADABLE_MEM)),
+                gib(sum(using.values()))))
     if fan_helper_installed():
         try:
             report = run_fans("status")
@@ -2134,6 +2368,8 @@ def cmd_status(args):
             bits += [paint("--stable", "bold")] if waiter.get("stable") else []
             bits += [paint("priority {}".format(waiter["priority"]), "bold")] if waiter.get("priority") else []
             bits.append("needs " + "+".join(s for s in SLOTS if s in waiter.get("needs", ())))
+            if waiter.get("mem"):
+                bits.append("--mem " + gib(waiter["mem"]))
             bits.append("waiting " + duration(now - waiter.get("since", now)))
             if waiter.get("ahead"):
                 bits.append(paint("waiting for a whole slot, so new sharers hold back", "yellow"))
@@ -2151,6 +2387,12 @@ def cmd_status(args):
             bits.append("cores for a nested job")
         if job.get("cpus"):
             bits.append("{} cores".format(job["cpus"]))
+        if job.get("mem") == UNREADABLE_MEM:
+            bits.append("claim unknown (lease being rewritten)")
+        elif job.get("mem"):
+            bits.append("claims " + gib(job["mem"]))
+        if job.get("pgid") in using:
+            bits.append("using " + gib(using[job["pgid"]]))
         if job.get("started") and job.get("child_pid"):
             bits.append(duration(now - job["started"]) + " running")
         if job.get("deadline"):
@@ -2249,8 +2491,9 @@ def main():
     run = sub.add_parser("run", help="run a command once its slots are free and the machine is cool enough")
     run.add_argument("--needs", type=parse_slots, required=True, help="gpu, cpu, or gpu,cpu")
     run.add_argument("--cpus", type=positive_int, help="cores this job will use: charges that many to the cpu budget instead of a share of the pool, so honest declarations fit more work on the machine")
+    run.add_argument("--mem", type=mem_size, help="memory the job needs at its peak, e.g. 24G or 512M (a bare number is GiB): it starts once that fits in available memory plus a swap allowance of 8 GiB (at most 20%% of RAM, and no more than the app memory compression could free), less what running jobs claimed and have not yet allocated and what --mem jobs waiting ahead of it (by priority, then jobs without --stable, then arrival) claim; exit 81 if it could not fit even after every running hwgate job exits. Not checked inside another gated job (claim on the outermost one) or with --user-override")
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds before the job is killed; 0 disables (default %(default)s)")
-    run.add_argument("--priority", type=int, default=0, help="while a waiting job with a higher priority needs a slot this job needs, or both are --stable, this one does not start; equal priorities keep the usual order (default %(default)s)")
+    run.add_argument("--priority", type=int, default=0, help="while a waiting job with a higher priority needs a slot this job needs, or both are --stable, this one does not start, and a higher-priority --mem waiter keeps its claim free from this one's --mem; equal priorities keep the usual order (default %(default)s)")
     run.add_argument("--max-wait", type=float, default=0, help="seconds to wait for admission before exiting 75; 0 waits forever")
     run.add_argument("--stable", action="store_true", help="needs stable performance: take the claimed slots alone (one --stable job at a time) at nominal after a cooldown, abort with 76 once throttled")
     run.add_argument("--throttle-budget", type=float, default=DEFAULT_THROTTLE_BUDGET, help="--stable: seconds of continuous throttling (heat plus a frequency drop) tolerated before aborting (default %(default)s)")

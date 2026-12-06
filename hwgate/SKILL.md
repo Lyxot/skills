@@ -28,7 +28,7 @@ hwgate run --needs cpu --cpus 4 --max-wait 300 -- python -m pytest -n 4 tests/
 - Heat: at serious or worse, nothing starts until 60s after it clears; `--stable` also waits for nominal. Running jobs are never stopped for heat.
 - Battery: below 35% on battery, exit 77; while charging, new jobs wait for 50%. Plugged in with the battery not charging (a charge limit, or charging paused), nothing waits.
 - `--timeout` (default 7200s) kills the job's process group, as does the job exiting. A gated job calling `hwgate` again reuses its slots.
-- There is no memory flag: GPU memory is wired, so size large models yourself, and use `--stable` to have the GPU alone.
+- `--mem <size>` (e.g. `--mem 40G`; a bare number is GiB) claims the memory the job needs at its peak, GPU (MLX) memory included. The job starts once the claim fits in available memory (free pages, file cache and purgeable memory, close to Activity Monitor's figure) plus a swap allowance of 8 GiB (at most 20% of RAM, and no more than the app memory macOS could compress or swap; wired GPU memory cannot be), less what running jobs claimed but have not yet allocated and what `--mem` jobs waiting ahead of it claim (by priority, then jobs without `--stable`, then arrival, whatever slots they need). If even every running hwgate job exiting would not free enough, it is refused with exit 81. Claim the peak (weights, activations and cache), not the file size; jobs without `--mem` are not checked. A job inside another gated job and `--user-override` skip the check, so claim it on the outermost job.
 
 ## Benchmarks: `--stable`
 
@@ -55,7 +55,7 @@ The fans need a one-time setup by the user (agents can't sudo): `sudo sh <skill 
 
 ## Priority
 
-`--priority N` (default 0) lets a job go first: while it waits for a slot, jobs with a lower priority that need that slot (and, if it is `--stable`, every lower-priority `--stable` job) do not start, and none raises a barrier against it. At equal priority, a waiting job without `--stable` goes before a `--stable` one that needs the same slot, which would hold that slot alone for its run. Otherwise the job that has waited longest goes first, even when a later one would fit now (a later job without `--stable` still goes before an earlier `--stable` one), and running jobs are never stopped. Set it only when the user asks for a job to go first; everyone else leaves it at 0, or priorities stop meaning anything.
+`--priority N` (default 0) lets a job go first: while it waits for a slot, jobs with a lower priority that need that slot (and, if it is `--stable`, every lower-priority `--stable` job) do not start, its `--mem` claim is kept free from lower-priority `--mem` jobs, and none raises a barrier against it. At equal priority, a waiting job without `--stable` goes before a `--stable` one that needs the same slot, which would hold that slot alone for its run. Otherwise the job that has waited longest goes first, even when a later one would fit now (a later job without `--stable` still goes before an earlier `--stable` one), and running jobs are never stopped. Set it only when the user asks for a job to go first; everyone else leaves it at 0, or priorities stop meaning anything.
 
 ## Pausing `--stable`
 
@@ -77,7 +77,7 @@ It kills every job holding a slot this job needs, and for a `--stable` job also 
 
 ## Status and exit codes
 
-`hwgate status` shows heat, battery, each unit's current frequency and how busy it is, budget, each slot and its jobs, the jobs waiting to start (in the order they start among jobs needing the same slot, and among `--stable` jobs: by priority, then jobs without `--stable`, then earliest arrival; new sharers hold back for a job waiting for a whole slot, which is marked), and each running job with its pid and command (`--full` for whole commands). `hwgate:` lines on stderr say why a job waits.
+`hwgate status` shows heat, battery, each unit's current frequency and how busy it is, budget, memory (available, the swap allowance, and what jobs claim and use), each slot and its jobs, the jobs waiting to start (in the order they start among jobs needing the same slot, and among `--stable` jobs: by priority, then jobs without `--stable`, then earliest arrival; new sharers hold back for a job waiting for a whole slot, which is marked), and each running job with its pid and command (`--full` for whole commands). `hwgate:` lines on stderr say why a job waits.
 
 | Code | Meaning | What to do |
 |---|---|---|
@@ -88,6 +88,7 @@ It kills every job holding a slot this job needs, and for a `--stable` job also 
 | 78 | killed by the user's `--user-override` | discard partial results; rerun once, it waits |
 | 79 | `--min-top-clock-residency` not met, or not measurable | the reason is logged; report the numbers as unqualified |
 | 80 | killed by the user with `hwgate kill`; the logged reason says why | discard partial results; fix what the reason names (a hang, memory use) before running it again |
+| 81 | `--mem` cannot fit even after every running hwgate job exits | claim less, or tell the user what holds the memory |
 | 124 | the job hit `--timeout` | it hung, or needs a longer `--timeout` |
 | 2 | bad usage or a request over the budget | fix the request |
 
