@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Run a long command on a Colab VM detached from the kernel, and wait on its process.
+
+  colab-job launch -s SESSION --id ID -- CMD [ARGS...]
+  colab-job wait   -s SESSION --id ID [--every 60] [--max-wait 86400]
+  colab-job tail   -s SESSION --id ID [-n 40]
+
+Files on the VM: /content/jobs/ID.{log,pid,rc}. `wait` exits with the job's own exit
+code, or one of its own: 90 session unreachable, 91 job gone without an exit code,
+92 --max-wait reached, 93 no such job / id already used / other helper failure.
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+
+JOBS = "/content/jobs"
+MARK = "COLABJOB="
+LOST = re.compile(r"not found|appears to be lost|no active session", re.I)
+UNREACHABLE, VANISHED, MAX_WAIT, FAILED = 90, 91, 92, 93
+
+LAUNCH = r'''
+import json, os, shlex, subprocess
+os.makedirs({jobs!r}, exist_ok=True)
+base = os.path.join({jobs!r}, {id!r})
+if os.path.exists(base + ".pid"):
+    print({mark!r} + json.dumps({{"error": "job id already used", "id": {id!r}}}))
+else:
+    cmd = {cmd!r}
+    script = "cd /content && " + " ".join(shlex.quote(c) for c in cmd) + "; echo $? > " + shlex.quote(base + ".rc.tmp") + " && mv " + shlex.quote(base + ".rc.tmp") + " " + shlex.quote(base + ".rc")
+    log = open(base + ".log", "ab")
+    p = subprocess.Popen(["bash", "-c", script], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    start = open(f"/proc/{{p.pid}}/stat").read().rsplit(")", 1)[1].split()[19]
+    open(base + ".pid", "w").write(f"{{p.pid}} {{start}}")
+    print({mark!r} + json.dumps({{"pid": p.pid, "log": base + ".log"}}))
+'''
+
+POLL = r'''
+import json, os
+base = os.path.join({jobs!r}, {id!r})
+st = {{"id": {id!r}}}
+try:
+    pid, start = open(base + ".pid").read().split()
+except FileNotFoundError:
+    st["error"] = "no such job"
+else:
+    try:
+        fields = open(f"/proc/{{pid}}/stat").read().rsplit(")", 1)[1].split()
+        # A job killed under the kernel stays a zombie until the kernel reaps it.
+        st["alive"] = fields[19] == start and fields[0] != "Z"
+    except FileNotFoundError:
+        st["alive"] = False
+    if os.path.exists(base + ".rc"):
+        st["rc"] = int(open(base + ".rc").read().strip() or 1)
+    try:
+        with open(base + ".log", "rb") as f:
+            f.seek(0, 2); f.seek(max(0, f.tell() - 65536))
+            st["tail"] = f.read().decode("utf-8", "replace").splitlines()[-{n}:]
+    except FileNotFoundError:
+        st["tail"] = []
+print({mark!r} + json.dumps(st))
+'''
+
+
+def run_cell(session, code, timeout=90):
+    p = subprocess.run(["colab", "exec", "-s", session, "--timeout", str(timeout)],
+                       input=code, capture_output=True, text=True)
+    out = p.stdout + p.stderr
+    for line in out.splitlines():
+        if line.startswith(MARK):
+            return json.loads(line[len(MARK):]), out
+    return None, out
+
+
+def launch(a):
+    res, out = run_cell(a.session, LAUNCH.format(jobs=JOBS, id=a.id, cmd=a.cmd, mark=MARK))
+    if res is None:
+        sys.stderr.write(out)
+        return UNREACHABLE if LOST.search(out) else FAILED
+    print(json.dumps(res))
+    return FAILED if "error" in res else 0
+
+
+def poll(a, n):
+    return run_cell(a.session, POLL.format(jobs=JOBS, id=a.id, n=n, mark=MARK))
+
+
+def tail(a):
+    res, out = poll(a, a.n)
+    if res is None:
+        sys.stderr.write(out)
+        return UNREACHABLE if LOST.search(out) else FAILED
+    print("\n".join(res.pop("tail", [])))
+    print(json.dumps(res), file=sys.stderr)
+    return 0
+
+
+def wait(a):
+    deadline = time.time() + a.max_wait
+    misses, shown = 0, None
+    while True:
+        res, out = poll(a, 20)
+        if res is None:
+            misses += 1
+            print(f"[colab-job] poll failed ({misses}/3): {out.strip()[-300:]}", flush=True)
+            if LOST.search(out) or misses >= 3:
+                return UNREACHABLE
+        else:
+            misses = 0
+            if "error" in res:
+                print(f"[colab-job] {res['error']}", flush=True)
+                return FAILED
+            last = res["tail"][-1] if res["tail"] else ""
+            if last != shown:
+                print(f"[colab-job] {time.strftime('%H:%M:%S')} {last}", flush=True)
+                shown = last
+            if "rc" in res:
+                print("\n".join(res["tail"]), flush=True)
+                print(f"[colab-job] {a.id} exited {res['rc']}", flush=True)
+                return res["rc"]
+            if not res["alive"]:
+                print("\n".join(res["tail"]), flush=True)
+                print(f"[colab-job] {a.id} died without an exit code", flush=True)
+                return VANISHED
+        if time.time() > deadline:
+            print(f"[colab-job] still running after --max-wait {a.max_wait}s", flush=True)
+            return MAX_WAIT
+        time.sleep(a.every)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="op", required=True)
+    for name in ("launch", "wait", "tail"):
+        p = sub.add_parser(name)
+        p.add_argument("-s", "--session", required=True)
+        p.add_argument("--id", required=True, type=lambda s: s if re.fullmatch(r"[\w.-]+", s) else ap.error("bad --id"))
+        if name == "launch":
+            p.add_argument("cmd", nargs=argparse.REMAINDER)
+        if name == "wait":
+            p.add_argument("--every", type=int, default=60)
+            p.add_argument("--max-wait", type=int, default=86400)
+        if name == "tail":
+            p.add_argument("-n", type=int, default=40)
+    a = ap.parse_args()
+    if a.op == "launch":
+        a.cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+        if not a.cmd:
+            ap.error("launch needs -- CMD")
+    sys.exit({"launch": launch, "wait": wait, "tail": tail}[a.op](a))
+
+
+if __name__ == "__main__":
+    main()
