@@ -199,7 +199,10 @@ ADMIT_WAIT = 10.0
 # A wait whose reason has not changed is repeated this often, so a long one does not look hung.
 WAIT_REMINDER = 60.0
 # Jobs share a slot. This is how many may hold one at once; --stable takes the slots it claims alone.
-SLOT_PARALLEL = 3
+SLOT_PARALLEL = 6
+# What a job that names no --cpus is charged is a share of the budget among this many jobs: memory
+# claims made sharing safe for more jobs, but a job that declares nothing may use every core.
+FAIR_SHARE_JOBS = 3
 # Thread-pool knobs a declared core count answers. A value the caller chose is
 # left alone; one an enclosing gated job was given is replaced, since it sizes
 # the pool to the wrong claim.
@@ -321,10 +324,10 @@ def cpu_budget():
 def fair_share_cores():
     """What a job that needs the cpu slot but named no core count is charged.
 
-    Rounded down, or the budget would refuse the last seat the slot offers; at least
-    one, or a budget below SLOT_PARALLEL would let any number of such jobs fit.
+    Rounded down, or the budget would refuse a share it offers; at least one, or a
+    budget below FAIR_SHARE_JOBS would let any number of such jobs fit.
     """
-    return max(1, cpu_budget() // SLOT_PARALLEL)
+    return max(1, cpu_budget() // FAIR_SHARE_JOBS)
 
 
 def thermal_state():
@@ -1764,6 +1767,18 @@ def queue_entry(record):
     return fd, path
 
 
+def priority_path(pid):
+    return os.path.join(STATE_DIR, "priority", str(pid))
+
+
+def priority_of(pid, default):
+    try:
+        with open(priority_path(pid)) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return default
+
+
 def read_queue():
     """Every live waiter's record, oldest first, dropping the files of waiters that are gone."""
     waiters = []
@@ -1783,8 +1798,11 @@ def read_queue():
         try:
             with open(path) as f:
                 # A rewrite can leave old bytes after the new record for a moment; the record is first.
-                waiters.append(json.JSONDecoder().raw_decode(f.read())[0])
-        except (OSError, ValueError):
+                waiter = json.JSONDecoder().raw_decode(f.read())[0]
+            # Set by `hwgate priority` or `next`: it counts at once, before the waiter itself polls.
+            waiter["priority"] = priority_of(waiter.get("pid"), waiter.get("priority", 0))
+            waiters.append(waiter)
+        except (OSError, ValueError, AttributeError):
             pass
     return sorted(waiters, key=lambda w: w.get("since", 0))
 
@@ -1797,6 +1815,9 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
     record = dict(queued or {}, pid=os.getpid(), since=start, reason="starting",
                   needs=sorted(set(requested) - held), stable=stable,
                   override=bool(override), priority=priority, mem=mem, ahead=False)
+    # One left by an earlier waiter this pid named, killed before it could remove it.
+    with contextlib.suppress(OSError):
+        os.remove(priority_path(os.getpid()))
     # Listed before the first attempt, so a later job that asks while this one is between attempts sees it.
     try:
         entry = queue_entry(record)
@@ -1805,6 +1826,7 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
         log("cannot list this job in the queue ({}); it still waits its turn".format(e))
     try:
         while True:
+            priority = priority_of(os.getpid(), priority)
             if override:
                 # Each attempt, since a job can take the slot while the killed one is exiting.
                 preempt(set(requested) - held, override, handled, stable)
@@ -1848,8 +1870,8 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
                 log("still waiting after {:.0f}s: {}".format(now - start, reason))
                 last_logged = now
             # Kept current for status even when only the figures in it changed.
-            if (reason, bool(barriers)) != (record["reason"], record["ahead"]):
-                record.update(reason=reason, ahead=bool(barriers))
+            if (reason, bool(barriers), priority) != (record["reason"], record["ahead"], record["priority"]):
+                record.update(reason=reason, ahead=bool(barriers), priority=priority)
                 try:
                     if entry is None:
                         entry = queue_entry(record)
@@ -1865,6 +1887,8 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
     finally:
         for fd in barriers.values():
             os.close(fd)
+        with contextlib.suppress(OSError):
+            os.remove(priority_path(os.getpid()))
         if entry is not None:
             with contextlib.suppress(OSError):
                 os.remove(entry[1])
@@ -2475,6 +2499,23 @@ def cmd_kill(args):
     return 0
 
 
+def cmd_priority(args):
+    waiters = read_queue()
+    if not any(w.get("pid") == args.pid for w in waiters):
+        log("no job waiting to start has pid {} (waiting: {})".format(
+            args.pid, ", ".join(str(w.get("pid")) for w in waiters) or "none"))
+        return 1
+    if args.action == "next":
+        others = [w.get("priority", 0) for w in waiters if w.get("pid") != args.pid]
+        args.priority = max(others, default=0) + 1
+    staged = "{}.{}.tmp".format(priority_path(args.pid), os.getpid())
+    with open(staged, "w") as f:
+        f.write(str(args.priority))
+    os.replace(staged, priority_path(args.pid))
+    print("pid {} now waits with priority {}".format(args.pid, args.priority))
+    return 0
+
+
 def cmd_resume_stable(args):
     try:
         os.remove(os.path.join(STATE_DIR, "stable-paused"))
@@ -2509,11 +2550,17 @@ def main():
     kill = sub.add_parser("kill", help="kill a running job, telling its agent why (it exits 80 and logs the reason)")
     kill.add_argument("pid", type=int, help="the job's pid as hwgate status shows it, or its wrapper's")
     kill.add_argument("--reason", required=True, help="what went wrong, e.g. timeout or oom; the killed job reports it")
+    prio = sub.add_parser("priority", help="change a waiting job's priority (user only), as if it had been started with --priority")
+    prio.add_argument("pid", type=int, help="the waiting job's pid, as hwgate status lists it")
+    prio.add_argument("priority", type=int)
+    nxt = sub.add_parser("next", help="move a waiting job to the front (user only): priority one above every other waiter, so it starts before any that needs a slot it needs")
+    nxt.add_argument("pid", type=int, help="the waiting job's pid, as hwgate status lists it")
     args = parser.parse_args()
-    for directory in ("leases", "queue"):
+    for directory in ("leases", "queue", "priority"):
         os.makedirs(os.path.join(STATE_DIR, directory), exist_ok=True)
     return {"run": cmd_run, "status": cmd_status, "pause-stable": cmd_pause_stable,
-            "resume-stable": cmd_resume_stable, "kill": cmd_kill}[args.action](args)
+            "resume-stable": cmd_resume_stable, "kill": cmd_kill, "priority": cmd_priority,
+            "next": cmd_priority}[args.action](args)
 
 
 if __name__ == "__main__":

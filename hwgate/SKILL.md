@@ -23,7 +23,7 @@ hwgate run --needs cpu --cpus 4 --max-wait 300 -- python -m pytest -n 4 tests/
 
 ## Admission
 
-- Up to three jobs share a slot. A job that joins a busy slot prints the jobs already on it; quote that line next to any duration from a shared run.
+- Up to six jobs share a slot; a job that names no `--cpus` is charged a third of the core budget (rounded down), so about three of those share the cpu slot. A job that joins a busy slot prints the jobs already on it; quote that line next to any duration from a shared run.
 - `--cpus <n>` charges `n` cores of the budget and exports `HWGATE_CPUS` and `OMP_NUM_THREADS`. Pass the same `n` to `pytest -n`, never `auto`. Undeclared cpu jobs are charged a third of the budget.
 - Heat: at serious or worse, nothing starts until 60s after it clears; `--stable` also waits for nominal. Running jobs are never stopped for heat.
 - Battery: below 35% on battery, exit 77; while charging, new jobs wait for 50%. Plugged in with the battery not charging (a charge limit, or charging paused), nothing waits.
@@ -65,6 +65,8 @@ The fans need a one-time setup by the user (agents can't sudo): `sudo sh <skill 
 
 `hwgate kill <pid> --reason TEXT` ends a running job (the pid `hwgate status` shows, or its wrapper's) and has it exit 80, logging the reason, e.g. `timeout` or `oom`. It is the user's command: run it only when the user asks.
 
+`hwgate priority <pid> <N>` changes a waiting job's priority, as if it had been started with `--priority N`; `hwgate next <pid>` gives it one above every other waiter, so it starts before any waiter that needs a slot it needs. The pid is the waiter's as `hwgate status` lists it under the queue. Running jobs are not affected. Both are the user's commands: run them only when the user asks.
+
 ## User override
 
 Only when the user explicitly tells you to take the machine for a job, add `--user-override` with their instruction word for word:
@@ -97,7 +99,7 @@ It kills every job holding a slot this job needs, and for a `--stable` job also 
 - Never run gated work outside `hwgate` because a slot is busy. Wait or retry.
 - Never pass `--user-override` without the user's explicit, verbatim instruction for that takeover.
 - Never raise `--priority` unless the user asked for that job to go first.
-- Never run `pause-stable`, `resume-stable` or `kill` unless the user asked.
+- Never run `pause-stable`, `resume-stable`, `kill`, `priority` or `next` unless the user asked.
 - Never under-declare `--cpus`.
 - Never set `HWGATE_FORCE_*`, `HWGATE_STATE_DIR`, `HWGATE_FAN_IDLE_AFTER` or `HWGATE_TOP_CLOCK_MIN_ACTIVE` outside hwgate's own tests.
 - Don't wrap commands that leave a background process behind: it is killed when the job returns.

@@ -58,6 +58,9 @@ def hold_lease(path, seconds=30):
     return holder
 
 
+SEATS = 6
+
+
 def load_hwgate():
     """The script as a module, for contracts no end-to-end run can reach on demand."""
     loader = importlib.machinery.SourceFileLoader("hwgate_module", str(HWGATE))
@@ -148,7 +151,7 @@ def gate(tmp_path):
 
 
 def test_an_undeclared_cpu_job_is_charged_its_share_of_the_pool(gate):
-    """Not every core: the slot holds three jobs, so it is charged a third of them.
+    """Not every core: it is charged a third of them (FAIR_SHARE_JOBS).
 
     Charging it the whole budget would refuse the next declared job on a slot that
     still has room; charging it nothing would tell that job the machine is idle.
@@ -199,7 +202,7 @@ def test_undeclared_jobs_share_a_slot(gate):
     """Work that does not ask for speed runs alongside other work."""
     gate.background("run", "--needs", "cpu", "--", "sleep", "20")
     gate.background("run", "--needs", "cpu", "--", "sleep", "20")
-    assert "cpu: 2 of 3 jobs" in gate("status").stdout
+    assert "cpu: 2 of 6 jobs" in gate("status").stdout
     assert "budget: 4/8 cores declared" in gate("status").stdout
 
 
@@ -214,14 +217,14 @@ def test_a_declared_job_fits_beside_undeclared_ones_until_the_budget_is_full(gat
     assert "cpu budget: 4 of 8 cores declared, this job needs 6" in result.stderr
 
 
-def test_a_slot_holds_no_more_than_three_jobs(gate):
-    """Sharing is not unlimited: past three, waiting beats thrashing."""
-    for _ in range(3):
+def test_a_slot_holds_no_more_than_six_jobs(gate):
+    """Sharing is not unlimited: past six, waiting beats thrashing."""
+    for _ in range(SEATS):
         gate.background("run", "--needs", "gpu", "--", "sleep", "20")
     result = gate("run", "--needs", "gpu", "--max-wait", "0.2", "--", "true")
     assert result.returncode == 75
-    assert "gpu slot is full: 3 of 3 jobs" in result.stderr
-    assert "gpu: 3 of 3 jobs" in gate("status").stdout
+    assert "gpu slot is full: 6 of 6 jobs" in result.stderr
+    assert "gpu: 6 of 6 jobs" in gate("status").stdout
 
 
 def test_status_leaves_an_abandoned_job_running(gate):
@@ -295,12 +298,12 @@ def test_a_live_lease_from_another_job_is_counted_and_left_alone(gate):
         assert refused.returncode == 75
         assert "cpu budget: 2 of 8 cores declared, this job needs 7" in refused.stderr
         assert json.loads(foreign.read_text())["cpus"] == 2
-        # It names no slots, so it is read as holding both: two more jobs fill the slot.
-        for _ in range(2):
+        # It names no slots, so it is read as holding both: five more jobs fill the slot.
+        for _ in range(SEATS - 1):
             gate.background("run", "--needs", "gpu", "--", "sleep", "20")
         full = gate("run", "--needs", "gpu", "--max-wait", "0.2", "--", "true")
         assert full.returncode == 75
-        assert "gpu slot is full: 3 of 3 jobs" in full.stderr, full.stderr
+        assert "gpu slot is full: 6 of 6 jobs" in full.stderr, full.stderr
     finally:
         holder.kill()
         holder.wait()
@@ -525,7 +528,7 @@ def test_a_nested_job_does_not_inflate_what_the_machine_reports(gate):
                     "run", "--needs", "gpu,cpu", "--cpus", "4", "--", "sleep", "20")
     # background() returns on the parent's lease; the nested job takes the gpu slot after.
     until = time.time() + 10
-    while "gpu: 1 of 3 jobs" not in gate("status").stdout:
+    while "gpu: 1 of 6 jobs" not in gate("status").stdout:
         assert time.time() < until, "the nested job never took its gpu seat"
         time.sleep(0.05)
     assert "budget: 4/8 cores declared" in gate("status").stdout
@@ -569,7 +572,7 @@ def test_status_reports_the_budget_and_the_sharers(gate):
     assert "budget: 5/8 cores declared" in status
     pid = [json.loads(p.read_text()) for p in gate.leases.glob("*.json")][0]["child_pid"]
     for slot in ("gpu", "cpu"):
-        assert "{}: 1 of 3 jobs (job {})".format(slot, pid) in status, status
+        assert "{}: 1 of 6 jobs (job {})".format(slot, pid) in status, status
     # One entry for the job, however many slots it shares.
     assert status.count("job {}: shares gpu+cpu, 5 cores".format(pid)) == 1, status
     assert "    sleep 20\n" in status
@@ -625,7 +628,7 @@ def wait_for_status(gate, text, deadline=15.0):
 
 
 def test_status_lists_waiting_jobs_by_arrival_and_tags_whole_slot_takers(gate):
-    for _ in range(3):
+    for _ in range(SEATS):
         gate.background("run", "--needs", "gpu", "--", "sleep", "30")
 
     def wait_in_line(*args):
@@ -1641,7 +1644,7 @@ def test_a_nested_job_is_charged_what_it_declares_beyond_its_parent(gate):
     assert "8/8 cores" in result.stdout, result.stdout
     assert "charging the difference" in result.stderr
     # The extra charge is cores only: one job is still one seat, or two such jobs fill a slot.
-    assert "cpu: 1 of 3 jobs" in result.stdout, result.stdout
+    assert "cpu: 1 of 6 jobs" in result.stdout, result.stdout
 
 
 def nested_lease(gate):
@@ -1741,11 +1744,10 @@ def test_stable_is_refused_by_an_inherited_variable_with_no_lease_behind_it(gate
 
 
 def test_three_undeclared_jobs_fit_the_seats_the_slot_offers(gate):
-    """The share must round down, or the budget refuses the last seat the slot allows.
+    """The share must round down, or the budget refuses a share it offers.
 
-    Eight cores over three seats is two each: three jobs then declare six and fit. At
-    three each they would declare nine, and the third would be refused for the budget
-    while a seat sat free, which contradicts the limit the slot advertises.
+    Eight cores in thirds is two each: three jobs then declare six and fit. At three
+    each they would declare nine, and the third would be refused.
     """
     for _ in range(2):
         gate.background("run", "--needs", "cpu", "--", "sleep", "20")
@@ -1754,13 +1756,22 @@ def test_three_undeclared_jobs_fit_the_seats_the_slot_offers(gate):
     assert "ran" in third.stdout
 
 
-def test_the_cpu_slot_also_stops_at_three_jobs(gate):
+def test_the_cpu_slot_also_stops_at_six_jobs(gate):
     """The seat limit is a property of a slot, not something the gpu path does."""
-    for _ in range(3):
+    for _ in range(SEATS):
         gate.background("run", "--needs", "cpu", "--cpus", "1", "--", "sleep", "20")
     result = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "0.2", "--", "true")
     assert result.returncode == 75
-    assert "cpu slot is full: 3 of 3 jobs" in result.stderr
+    assert "cpu slot is full: 6 of 6 jobs" in result.stderr
+
+
+def test_jobs_naming_no_cores_take_a_third_of_the_budget_each(gate):
+    """Six seats, but a job declaring no --cpus may use every core: only three of those share the cpu slot."""
+    for _ in range(3):
+        gate.background("run", "--needs", "cpu", "--", "sleep", "20", HWGATE_CPU_BUDGET=9)
+    result = gate("run", "--needs", "cpu", "--max-wait", "0.2", "--", "true", HWGATE_CPU_BUDGET=9)
+    assert result.returncode == 75
+    assert "cpu budget: 9 of 9 cores declared, this job needs 3" in result.stderr, result.stderr
 
 
 def test_a_lease_that_cannot_be_read_occupies_a_seat(gate):
@@ -1769,7 +1780,7 @@ def test_a_lease_that_cannot_be_read_occupies_a_seat(gate):
     Asserted through admission rather than through `status`, because what matters is
     that the seat is not handed out twice.
     """
-    for _ in range(2):
+    for _ in range(SEATS - 1):
         gate.background("run", "--needs", "gpu", "--", "sleep", "20")
     damaged = gate.leases / "damaged.json"
     damaged.write_text("{ truncated")
@@ -1778,7 +1789,7 @@ def test_a_lease_that_cannot_be_read_occupies_a_seat(gate):
         # Declares nothing, so the budget cannot answer and only the seat count can.
         result = gate("run", "--needs", "gpu", "--max-wait", "0.2", "--", "true")
         assert result.returncode == 75
-        assert "gpu slot is full: 3 of 3 jobs" in result.stderr
+        assert "gpu slot is full: 6 of 6 jobs" in result.stderr
     finally:
         holder.kill()
         holder.wait()
@@ -1821,9 +1832,9 @@ def test_a_job_joining_a_busy_slot_is_told_who_else_is_on_it(gate):
     result = gate("run", "--needs", "gpu,cpu", "--cpus", "1", "--max-wait", "5", "--", "echo", "ran")
     assert result.returncode == 0, result.stderr
     assert "ran" in result.stdout
-    assert "gpu: 3 of 3 seats taken, alongside pid " in result.stderr
+    assert "gpu: 3 of 6 seats taken, alongside pid " in result.stderr
     # The core figure counts this job too, or it understates what the slot is carrying.
-    assert "cpu: 3 of 3 seats taken, 6 of 8 cores declared, alongside pid " in result.stderr
+    assert "cpu: 3 of 6 seats taken, 6 of 8 cores declared, alongside pid " in result.stderr
     # Each of the two other jobs, on each of the two slots.
     assert result.stderr.count("sleep 20") == 2 and result.stderr.count("sleep 21") == 2, result.stderr
 
@@ -1912,7 +1923,7 @@ def test_a_refusal_names_the_jobs_on_the_slot_not_a_stale_holder_record(gate):
     gate("status")
     (gate.leases.parent / "gpu.json").write_text(json.dumps(
         {"child_pid": 999999, "started": time.time(), "cmd": "a stable job long gone"}))
-    for _ in range(3):
+    for _ in range(SEATS):
         gate.background("run", "--needs", "gpu", "--", "sleep", "20")
     result = gate("run", "--needs", "gpu", "--max-wait", "0.2", "--", "true")
     assert result.returncode == 75
@@ -2037,7 +2048,7 @@ def test_a_waiting_higher_priority_job_holds_back_jobs_needing_its_slots(gate):
 
 
 def test_a_higher_priority_waiter_does_not_hold_back_other_slots(gate):
-    for _ in range(3):
+    for _ in range(SEATS):
         gate.background("run", "--needs", "gpu", "--", "sleep", "20")
     high = queued_waiter(gate, "--needs", "gpu", "--priority", "5", "--max-wait", "25", "--", "true")
     try:
@@ -2064,7 +2075,7 @@ def test_a_lower_priority_barrier_gives_way_to_a_higher_priority_sharer(gate):
 
 @pytest.mark.parametrize("priority, deferred", [("0", True), ("1", False)])
 def test_a_stable_job_gives_way_to_a_waiter_without_stable_of_its_priority(gate, priority, deferred):
-    for _ in range(3):
+    for _ in range(SEATS):
         gate.background("run", "--needs", "gpu", "--", "sleep", "20")
     waiter = queued_waiter(gate, "--needs", "gpu", "--max-wait", "25", "--", "true")
     try:
@@ -2094,7 +2105,7 @@ def test_a_stable_waiters_barrier_gives_way_to_a_sharer_of_its_priority(gate):
 
 @pytest.mark.parametrize("priority, stable_first", [("0", False), ("1", True)])
 def test_status_lists_waiters_without_stable_first_within_a_priority(gate, priority, stable_first):
-    for _ in range(3):
+    for _ in range(SEATS):
         gate.background("run", "--needs", "gpu", "--", "sleep", "20")
     stable = queued_waiter(gate, "--needs", "gpu", "--stable", "--priority", priority, "--max-wait", "25", "--",
                            "true", HWGATE_COOLDOWN=0)
@@ -2217,7 +2228,7 @@ def test_a_stable_job_waiting_for_nominal_pins_the_fans(gate, tmp_path, thermal,
     if paused:
         assert gate("pause-stable").returncode == 0
     if thermal == "0":
-        for _ in range(3):
+        for _ in range(SEATS):
             gate.background("run", "--needs", "gpu", "--", "sleep", "20")
     result = gate("run", "--needs", "gpu", "--stable", "--max-wait", "2", "--", "true",
                   HWGATE_FAN_CMD=helper, HWGATE_FORCE_THERMAL=thermal)
@@ -2515,7 +2526,7 @@ def test_a_claim_that_could_never_fit_is_refused_while_stable_jobs_are_paused(ga
 
 
 def test_a_claim_that_could_never_fit_is_refused_even_while_its_slot_is_full(gate):
-    for _ in range(3):
+    for _ in range(SEATS):
         gate.background("run", "--needs", "gpu", "--", "sleep", "60")
     result = gate("run", "--needs", "gpu", "--mem", "500G", "--max-wait", "5", "--", "echo", "ran",
                   HWGATE_FORCE_MEMORY="64,40")
@@ -2588,3 +2599,45 @@ def test_status_shows_memory_and_each_jobs_claim_and_use(gate):
     status = gate("status", HWGATE_FORCE_MEMORY="64,40").stdout
     assert "memory: 40.0 GiB of 64.0 GiB available, plus 8.0 GiB of swap allowance for --mem jobs; jobs claim 30.0 GiB" in status
     assert re.search(r"shares cpu, 1 cores, claims 30\.0 GiB, using \d+\.\d GiB", status), status
+
+
+@pytest.mark.parametrize("command", [["next"], ["priority", "7"]], ids=["next", "priority"])
+def test_the_user_can_move_a_waiting_job_to_the_front(gate, tmp_path, command):
+    release, order = tmp_path / "release", tmp_path / "order"
+    gate.background("run", "--needs", "gpu", "--stable", "--", "sh", "-c",
+                    "while [ ! -f {} ]; do sleep 0.1; done".format(release), HWGATE_COOLDOWN=0)
+    record = "echo {} >> " + str(order)
+    earlier = queued_waiter(gate, "--needs", "gpu", "--max-wait", "30", "--", "sh", "-c", record.format("earlier"))
+    later = queued_waiter(gate, "--needs", "gpu", "--max-wait", "30", "--", "sh", "-c", record.format("later") + "; sleep 1")
+    try:
+        moved = gate(command[0], str(later.pid), *command[1:])
+        assert moved.returncode == 0, moved.stderr
+        # At once, before either waiter has polled since.
+        release.touch()
+        assert earlier.wait(timeout=30) == 0 and later.wait(timeout=30) == 0
+        assert order.read_text().split() == ["later", "earlier"]
+    finally:
+        for proc in (earlier, later):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def test_only_a_waiting_job_can_be_moved(gate):
+    result = gate("next", "4242")
+    assert result.returncode == 1 and "no job waiting to start has pid 4242" in result.stderr, result.stderr
+
+
+def test_next_goes_above_a_priority_set_but_not_yet_published(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    (tmp_path / "priority").mkdir()
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    for pid in (1, 2):
+        (queue / "{}-x.json".format(pid)).write_text(json.dumps({"pid": pid, "priority": 0, "since": pid}))
+    monkeypatch.setattr(hw, "flock_nb", lambda fd: False)  # read as live waiters
+    # `hwgate priority 1 5` ran a moment ago; waiter 1 has not polled since.
+    (tmp_path / "priority" / "1").write_text("5")
+    assert hw.cmd_priority(types.SimpleNamespace(action="next", pid=2, priority=None)) == 0
+    assert (tmp_path / "priority" / "2").read_text() == "6"
