@@ -93,6 +93,7 @@ def gate(tmp_path):
         # admitted at all, and the suite runs while other agents load the Mac.
         env["HWGATE_FORCE_THERMAL"] = "0"
         env["HWGATE_FORCE_BATTERY"] = "none"
+        env["HWGATE_FORCE_POWER"] = "null"
         # Once the real helper is installed, every --stable test would spin the fans up.
         env["HWGATE_FAN_CMD"] = ""
         for key, value in extra.items():
@@ -2641,3 +2642,24 @@ def test_next_goes_above_a_priority_set_but_not_yet_published(monkeypatch, tmp_p
     (tmp_path / "priority" / "1").write_text("5")
     assert hw.cmd_priority(types.SimpleNamespace(action="next", pid=2, priority=None)) == 0
     assert (tmp_path / "priority" / "2").read_text() == "6"
+
+
+CHARGER = {"ExternalConnected": True, "Voltage": 12500, "Amperage": 400,
+           "AdapterDetails": {"Name": "140W USB-C Power Adapter", "Watts": 140},
+           "PowerTelemetryData": {"SystemPowerIn": 27300, "SystemLoad": 22300}}
+ON_BATTERY = {"ExternalConnected": False, "Voltage": 12000, "Amperage": (1 << 64) - 1500,
+              "PowerTelemetryData": {"SystemPowerIn": 0, "SystemLoad": 17600}}
+
+
+@pytest.mark.parametrize("reading, line", [
+    (CHARGER, "power: 140W USB-C Power Adapter (140 W), drawing 27.3 W from it; system uses 22.3 W, battery charging at 5.0 W"),
+    (ON_BATTERY, "power: on battery; system uses 17.6 W, battery draining 18.0 W"),
+    (dict(CHARGER, AdapterDetails={"Description": "pd charger"}),
+     "power: pd charger, drawing 27.3 W from it; system uses 22.3 W, battery charging at 5.0 W"),
+    (None, None)], ids=["charger", "battery", "unnamed-charger", "no-telemetry"])
+def test_status_reports_charger_and_system_watts(gate, reading, line):
+    status = gate("status", HWGATE_FORCE_POWER=json.dumps(reading)).stdout
+    if line:
+        assert line + "\n" in status, status
+    else:
+        assert "power:" not in status, status

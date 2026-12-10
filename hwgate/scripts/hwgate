@@ -407,6 +407,39 @@ def battery():
         return None
 
 
+def power():
+    """Watts from the battery's power telemetry: charger name and rating, drawn from it, system load and
+    battery flow (positive charging); None on a Mac without that telemetry."""
+    forced = os.environ.get("HWGATE_FORCE_POWER")
+    try:
+        if forced is not None:
+            props = json.loads(forced)  # tests pass the AppleSmartBattery fields as JSON, or null
+        else:
+            out = subprocess.run(["ioreg", "-rn", "AppleSmartBattery", "-a"], capture_output=True, check=True,
+                                 timeout=2).stdout
+            props = plistlib.loads(out)[0]
+        telemetry = props["PowerTelemetryData"]
+        amperage = props.get("Amperage", 0)
+        amperage -= 1 << 64 if amperage >= 1 << 63 else 0
+        adapter = props.get("AdapterDetails") or {}
+        return {"charger": (adapter.get("Name") or adapter.get("Description") or "charger") if props.get("ExternalConnected") else None,
+                "rated": adapter.get("Watts"), "drawn": telemetry.get("SystemPowerIn", 0) / 1000,
+                "load": telemetry["SystemLoad"] / 1000, "battery": props.get("Voltage", 0) * amperage / 1e6}
+    except Exception:
+        return None
+
+
+def power_text(reading):
+    flow = reading["battery"]
+    battery = ("battery charging at {:.1f} W".format(flow) if flow > 0.5 else
+               "battery draining {:.1f} W".format(-flow) if flow < -0.5 else "battery idle")
+    if reading["charger"] is None:
+        return "power: on battery; system uses {:.1f} W, {}".format(reading["load"], battery)
+    rated = " ({} W)".format(reading["rated"]) if reading["rated"] else ""
+    return "power: {}{}, drawing {:.1f} W from it; system uses {:.1f} W, {}".format(
+        reading["charger"], rated, reading["drawn"], reading["load"], battery)
+
+
 def stable_pause():
     """The pause-stable record ({"since", "reason"}), or None while --stable jobs may start."""
     try:
@@ -2306,6 +2339,9 @@ def cmd_status(args):
         hold, refused = battery_hold(reading, record=False)
         print(paint(hold, "red" if refused else "yellow") if hold else "battery: {:.0f}%, {}".format(
             reading[0], {"charging": "charging", "power": "on power, not charging"}.get(reading[1], "on battery")))
+    watts = power()
+    if watts:
+        print(power_text(watts))
     ceilings = freq_ceilings()
     if ceilings:
         print("hardware max: " + ", ".join("{} {:.0f} MHz".format(s, ceilings[s]) for s in sorted(ceilings)))
