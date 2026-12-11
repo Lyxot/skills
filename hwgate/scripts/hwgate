@@ -127,7 +127,7 @@ Usage:
 
 Exit codes: the job's own code; 124 on timeout; 75 when --max-wait ran out
 before the job could start; 76 when a --stable job was aborted for
-throttling; 77 when a low battery, on battery
+throttling, or a --backup-abort job for a Time Machine backup; 77 when a low battery, on battery
 power, refused the job; 78 when a --user-override killed the job; 79 when
 a --min-top-clock-residency run was not certified at the GPU's top clock; 80
 when the user ended the job with `hwgate kill --reason`, which it logs; 2 on
@@ -185,6 +185,10 @@ STABLE_SPLIT_HINT = float(os.environ.get("HWGATE_STABLE_SPLIT_HINT", "600"))
 # Pins the fans for a --stable run once install-fan-helper.sh has run; empty disables.
 FAN_CMD = os.environ.get("HWGATE_FAN_CMD", "sudo -n /usr/local/libexec/hwgate-fan").split()
 DEFAULT_THROTTLE_BUDGET = 10.0
+# Seconds between Time Machine checks during a --backup-abort run; each one starts tmutil.
+BACKUP_POLL = 5.0
+# What run_once returns for a --rerunnable job a backup aborted.
+RERUN = object()
 # Battery percent below which a job is refused, and the level a charging battery must regain.
 BATTERY_MIN = 35.0
 BATTERY_RESUME = 50.0
@@ -375,6 +379,22 @@ def read_thermal():
     state = thermal_state()
     return (state, _cooldown_left("last_hot", state >= SERIOUS, COOLDOWN),
             _cooldown_left("last_warm", state >= FAIR, STABLE_COOLDOWN))
+
+
+def backup_running():
+    """Whether a Time Machine backup is running; unreadable reads as no, so a Mac without one is never held up."""
+    forced = os.environ.get("HWGATE_FORCE_BACKUP")
+    if forced is not None:
+        # Tests pass a digit, or a file path so the reading can change mid-run.
+        if not forced.isdigit():
+            with open(forced) as f:
+                forced = f.read().strip()
+        return forced == "1"
+    try:
+        out = subprocess.run(["tmutil", "status", "-X"], capture_output=True, check=True, timeout=2).stdout
+        return bool(plistlib.loads(out).get("Running"))
+    except Exception:
+        return False
 
 
 def battery():
@@ -1840,7 +1860,7 @@ def read_queue():
     return sorted(waiters, key=lambda w: w.get("since", 0))
 
 
-def acquire(requested, want, held, max_wait, stable, override=None, queued=None, priority=0, mem=0):
+def acquire(requested, want, held, max_wait, stable, override=None, queued=None, priority=0, mem=0, backup=False):
     start = time.time()
     delay = 1.0
     last_key, last_logged = None, 0.0
@@ -1871,6 +1891,8 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
                     sys.exit(EXIT_LOW_BATTERY)
                 state, cooldown, warm_cooldown = read_thermal()
                 reason = hold or too_hot_to_start(state, cooldown, warm_cooldown, stable)
+                if reason is None and backup and backup_running():
+                    reason = "a Time Machine backup is running; --backup-abort waits for it to finish"
                 if stable and not hold and state > NOMINAL and not stable_pause():
                     pin_fans_while_waiting()
                 elif _waiter_pinned and (state <= NOMINAL or stable_pause()):
@@ -2061,6 +2083,22 @@ def charge_extra(extra, command):
 
 
 def cmd_run(args):
+    if args.rerunnable and not args.backup_abort:
+        log("--rerunnable needs --backup-abort: it reruns a job that a Time Machine backup aborted")
+        return EXIT_USAGE
+    while True:
+        rc = run_once(args)
+        if rc is not RERUN:
+            return rc
+        log("--rerunnable: running the job again from the start once the backup finishes")
+        # The first run's handlers forward to a child that is gone, so they would swallow a stop while it waits.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_DFL)
+        # It was admitted once already; giving up now would leave it neither run nor reported as started.
+        args.max_wait = 0
+
+
+def run_once(args):
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         log("no command given; usage: hwgate run --needs gpu -- <command>")
@@ -2106,6 +2144,8 @@ def cmd_run(args):
             " claim the memory on the outermost job")
         mem = 0
     if needs <= held:
+        if args.backup_abort:
+            log("--backup-abort does not apply to a job inside another gated job; put it on the outermost job")
         extra = max(0, want - held_cpus)
         env = declared_env(dict(os.environ), args)
         if extra:
@@ -2124,7 +2164,7 @@ def cmd_run(args):
 
     fds, lease, share, state = acquire(needs, want, held, args.max_wait, args.stable, override,
                                        queued={"cmd": " ".join(command), "cwd": os.getcwd()},
-                                       priority=args.priority, mem=mem)
+                                       priority=args.priority, mem=mem, backup=args.backup_abort and override is None)
     if fds is None:
         log("gave up after waiting {}s; nothing was started".format(args.max_wait))
         return EXIT_GAVE_UP
@@ -2182,6 +2222,7 @@ def cmd_run(args):
     fans = start_run_fans() if watch else None
     # What hwgate itself did to end the job; the job's own exit code can collide with hwgate's.
     ended_by = None
+    next_backup_check = time.time() + BACKUP_POLL if args.backup_abort and override is None else None
     try:
         while True:
             try:
@@ -2198,6 +2239,16 @@ def cmd_run(args):
                 reason = watch.check(now_state) if watch else None
                 if fans:
                     fans.observe(watch.busy, now_state)
+                if not reason and next_backup_check and time.time() >= next_backup_check:
+                    next_backup_check = time.time() + BACKUP_POLL
+                    if backup_running():
+                        log("ABORTED after {:.0f}s: a Time Machine backup started (--backup-abort), and its disk and CPU"
+                            " load skew timings. {}".format(time.time() - info["started"], "hwgate reruns it once the"
+                            " backup finishes (--rerunnable)." if args.rerunnable else "Treat its partial results as"
+                            " invalid and rerun it; hwgate holds the rerun until the backup finishes."))
+                        terminate(proc)
+                        rc, ended_by = EXIT_UNSTABLE, "backup"
+                        break
                 if not reason:
                     continue
                 log(
@@ -2256,6 +2307,8 @@ def cmd_run(args):
                 pass
         for fd in list(fds.values()) + [lease_fd]:
             os.close(fd)
+    if ended_by == "backup" and args.rerunnable:
+        return RERUN
     return 128 - rc if rc < 0 else rc
 
 
@@ -2334,6 +2387,8 @@ def cmd_status(args):
     print(line)
     if pause:
         print(paint(pause_text(pause), "yellow"))
+    if backup_running():
+        print(paint("time machine: backing up; --backup-abort jobs wait for it to finish", "yellow"))
     reading = battery()
     if reading:
         hold, refused = battery_hold(reading, record=False)
@@ -2572,6 +2627,8 @@ def main():
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds before the job is killed; 0 disables (default %(default)s)")
     run.add_argument("--priority", type=int, default=0, help="while a waiting job with a higher priority needs a slot this job needs, or both are --stable, this one does not start, and a higher-priority --mem waiter keeps its claim free from this one's --mem; equal priorities keep the usual order (default %(default)s)")
     run.add_argument("--max-wait", type=float, default=0, help="seconds to wait for admission before exiting 75; 0 waits forever")
+    run.add_argument("--backup-abort", action="store_true", help="wait to start while a Time Machine backup runs, and abort with 76 once one starts (checked every few seconds); for timings a backup's disk and CPU load would skew")
+    run.add_argument("--rerunnable", action="store_true", help="--backup-abort: the job is safe to run again from the start, so after a backup aborts it hwgate waits for the backup to finish and reruns it, instead of exiting 76")
     run.add_argument("--stable", action="store_true", help="needs stable performance: take the claimed slots alone (one --stable job at a time) at nominal after a cooldown, abort with 76 once throttled")
     run.add_argument("--throttle-budget", type=float, default=DEFAULT_THROTTLE_BUDGET, help="--stable: seconds of continuous throttling (heat plus a frequency drop) tolerated before aborting (default %(default)s)")
     run.add_argument("--min-top-clock-residency", type=residency_threshold, help="--stable --needs gpu: exit 79 unless the GPU spent at least this fraction of the job's active time at its hardware-maximum clock, counted over the whole job (e.g. 0.99); off by default")

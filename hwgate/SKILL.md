@@ -34,6 +34,8 @@ hwgate run --needs cpu --cpus 4 --max-wait 300 -- python -m pytest -n 4 tests/
 
 `--stable` takes the slots it claims alone, so a GPU benchmark (`--needs gpu --stable`) runs beside CPU tests while no other job shares the GPU; only one `--stable` job runs at a time, whatever it claims. Work beside it still shares heat and memory bandwidth; claim `--needs gpu,cpu` when the numbers need the whole machine quiet. It starts only after 120s at nominal heat, and pins the fans while there is real load: once a unit it needs stays at least 50% busy (machine-wide) for 2s, at maximum or at a lower set level (see the fan setup below) that goes to maximum once the heat leaves nominal. After 20s below 20% busy, and when it exits, it puts them back on automatic unless another job holds them, even when the pin was left by a job that has gone; loading and teardown stay quiet. Without busy readings it pins them for the whole job. While it waits for nominal heat it pins them at the set level when no other job holds them, and hands them back once the heat is nominal; whichever job lets go last hands them back. It exits 76 if it is throttled (heat plus a frequency drop) longer than `--throttle-budget` (default 10s). On success it prints a `--stable run:` frequency summary; quote it next to the numbers.
 
+Time Machine backups load disk and CPU, so they can slow a benchmark. `--backup-abort` (any job, off by default) waits to start while a backup runs and exits 76 once one starts mid-run. Add `--rerunnable` when the job is safe to run again from the start: hwgate then waits for the backup to finish and reruns it itself, and exits with the final run's code. The aborted run's partial output stays in stdout ahead of the rerun's, so write results to a file the job truncates on start, or take only the last run's. Each rerun gets a fresh `--timeout` and waits for the backup however long it takes. Backups come about hourly, so use `--rerunnable` only for jobs well under an hour, such as one benchmark case; a longer one can be aborted on every attempt. Without it, discard the partial results and rerun.
+
 Give each case or A/B pair its own run, looping outside `hwgate`, so each starts cool and an abort costs one case. Inside a pair, alternate ABAB in one process.
 
 ```bash
@@ -85,7 +87,7 @@ It kills every job holding a slot this job needs, and for a `--stable` job also 
 |---|---|---|
 | the job's own | the job ran | read its output |
 | 75 | `--max-wait` ran out; nothing started | check `hwgate status`, retry later |
-| 76 | `--stable` aborted: throttling or `--min-freq-ratio` | discard partial numbers; rerun, it waits for the cooldown |
+| 76 | `--stable` aborted: throttling or `--min-freq-ratio`; or `--backup-abort` without `--rerunnable` aborted for a backup | discard partial numbers; rerun, it waits for the cooldown or for the backup to finish |
 | 77 | battery below 35%, on battery | tell the user the Mac needs power |
 | 78 | killed by the user's `--user-override` | discard partial results; rerun once, it waits |
 | 79 | `--min-top-clock-residency` not met, or not measurable | the reason is logged; report the numbers as unqualified |

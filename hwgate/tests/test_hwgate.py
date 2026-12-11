@@ -93,6 +93,7 @@ def gate(tmp_path):
         # admitted at all, and the suite runs while other agents load the Mac.
         env["HWGATE_FORCE_THERMAL"] = "0"
         env["HWGATE_FORCE_BATTERY"] = "none"
+        env["HWGATE_FORCE_BACKUP"] = "0"
         env["HWGATE_FORCE_POWER"] = "null"
         # Once the real helper is installed, every --stable test would spin the fans up.
         env["HWGATE_FAN_CMD"] = ""
@@ -2663,3 +2664,70 @@ def test_status_reports_charger_and_system_watts(gate, reading, line):
         assert line + "\n" in status, status
     else:
         assert "power:" not in status, status
+
+
+def test_a_running_backup_holds_back_only_backup_abort_jobs(gate):
+    assert "time machine: backing up" in gate("status", HWGATE_FORCE_BACKUP=1).stdout
+    assert gate("run", "--needs", "gpu", "--max-wait", "2", "--", "true", HWGATE_FORCE_BACKUP=1).returncode == 0
+    held = gate("run", "--needs", "gpu", "--backup-abort", "--max-wait", "2", "--", "echo", "measured",
+                HWGATE_FORCE_BACKUP=1)
+    assert held.returncode == 75 and "Time Machine backup is running" in held.stderr, held.stderr
+    assert "measured" not in held.stdout
+
+
+def test_a_backup_starting_mid_run_aborts_a_backup_abort_job(gate, tmp_path):
+    backup = tmp_path / "backup"
+    backup.write_text("0")
+    proc = gate.background("run", "--needs", "gpu", "--backup-abort", "--", "sleep", "60", HWGATE_FORCE_BACKUP=backup)
+    time.sleep(2)
+    backup.write_text("1")
+    _, err = proc.communicate(timeout=20)
+    assert proc.returncode == 76 and "Time Machine backup started" in err, err
+
+
+def test_a_rerunnable_job_runs_again_once_the_backup_finishes(gate, tmp_path):
+    backup, runs = tmp_path / "backup", tmp_path / "runs"
+    backup.write_text("0")
+    # The first run sleeps until the backup aborts it; the second finishes at once.
+    script = "echo run >> {0}; [ $(wc -l < {0}) -gt 1 ] || sleep 60".format(runs)
+    proc = gate.background("run", "--needs", "gpu", "--backup-abort", "--rerunnable", "--", "sh", "-c", script,
+                           HWGATE_FORCE_BACKUP=backup)
+    time.sleep(2)
+    backup.write_text("1")
+    time.sleep(8)
+    assert runs.read_text().count("run") == 1, "reran while the backup was still running"
+    backup.write_text("0")
+    _, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, err
+    assert runs.read_text().count("run") == 2 and "--rerunnable: running the job again" in err, err
+
+
+def test_rerunnable_needs_backup_abort(gate):
+    result = gate("run", "--needs", "gpu", "--rerunnable", "--", "true")
+    assert result.returncode == 2 and "--rerunnable needs --backup-abort" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("reply, running", [
+    (plistlib.dumps({"ClientID": "com.apple.backupd", "Running": True, "BackupPhase": "Copying"}), True),
+    (plistlib.dumps({"ClientID": "com.apple.backupd", "Running": False, "Percent": -1}), False),
+    (b"not a plist", False),
+], ids=["running", "idle", "unreadable"])
+def test_backups_are_read_from_tmutil(monkeypatch, reply, running):
+    module = load_hwgate()
+    monkeypatch.delenv("HWGATE_FORCE_BACKUP", raising=False)
+    monkeypatch.setattr(module.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=reply))
+    assert module.backup_running() is running
+
+
+def test_a_stop_ends_a_rerunnable_job_waiting_out_the_backup(gate, tmp_path):
+    backup = tmp_path / "backup"
+    backup.write_text("0")
+    proc = gate.background("run", "--needs", "gpu", "--backup-abort", "--rerunnable", "--max-wait", "1", "--",
+                           "sleep", "60", HWGATE_FORCE_BACKUP=backup)
+    time.sleep(2)
+    backup.write_text("1")
+    time.sleep(8)  # aborted, and now waiting past --max-wait for the backup to end
+    assert proc.poll() is None
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == -signal.SIGTERM
