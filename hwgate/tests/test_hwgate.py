@@ -1981,7 +1981,7 @@ def test_status_runs_nothing_external_while_holding_the_admit_lock(monkeypatch, 
     monkeypatch.setattr(module, "sysctl", lambda name: asked.append(lock_is_free(tmp_path / "admit.lock")) or 12)
     holder = hold_lease(torn)
     try:
-        module.cmd_status(types.SimpleNamespace(full=False))
+        module.cmd_status(types.SimpleNamespace(full=False, live=None))
     finally:
         holder.kill()
         holder.wait()
@@ -2731,3 +2731,66 @@ def test_a_stop_ends_a_rerunnable_job_waiting_out_the_backup(gate, tmp_path):
     assert proc.poll() is None
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=10) == -signal.SIGTERM
+
+
+def run_in_terminal(gate, *args, stop_after=None, columns=120, raw=False):
+    """hwgate in a pseudo-terminal, with its output (escape codes stripped unless raw); SIGINT after stop_after seconds."""
+    import fcntl, pty, select, struct, termios
+    main, side = pty.openpty()
+    fcntl.ioctl(side, termios.TIOCSWINSZ, struct.pack("HHHH", 40, columns, 0, 0))
+    proc = subprocess.Popen([sys.executable, str(HWGATE), *args], env=gate.environ(), stdin=side, stdout=side,
+                            stderr=side, close_fds=True)
+    os.close(side)
+    if stop_after:
+        time.sleep(stop_after)
+        proc.send_signal(signal.SIGINT)
+    chunks = []
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if not select.select([main], [], [], 1)[0]:
+            continue
+        try:
+            chunk = os.read(main, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(main)
+    if proc.poll() is None:
+        proc.kill()
+    rc = proc.wait(timeout=10)
+    out = b"".join(chunks).decode()
+    return rc, out if raw else re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", out)
+
+
+def test_a_terminal_gets_aligned_labels_bars_and_sections(gate):
+    gate.background("run", "--needs", "gpu", "--", "sleep", "20")
+    wait_for_status(gate, "gpu: 1 of")
+    rc, out = run_in_terminal(gate, "status")
+    assert rc == 0
+    assert "budget:    0/8 cores declared ░" in out, out
+    assert "gpu:       1 of 6 jobs █░░░░░" in out, out
+    assert "── slots" in out and "── jobs" in out, out
+
+
+def test_live_status_redraws_until_interrupted_and_gives_the_terminal_back(gate):
+    rc, out = run_in_terminal(gate, "status", "--live", "0.5", stop_after=3, raw=True)
+    assert rc == 0, out
+    assert out.count("hwgate status --live") >= 2, out
+    assert out.rstrip().endswith("\x1b[?25h\x1b[?1049l"), repr(out[-80:])
+
+
+def test_live_status_fits_a_narrow_terminal(gate):
+    gate.background("run", "--needs", "gpu", "--", "sleep", "20")
+    wait_for_status(gate, "gpu: 1 of")
+    rc, out = run_in_terminal(gate, "status", "--live", "0.5", stop_after=2, columns=40, raw=True)
+    assert rc == 0, out
+    # Each frame starts by clearing the screen, so its first line is not the end of the last frame's footer.
+    out = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", out.replace("\x1b[H\x1b[J", "\n")).replace("\r", "")
+    assert max(len(line) for line in out.split("\n")) <= 40, out
+
+
+def test_live_status_needs_a_terminal(gate):
+    result = gate("status", "--live")
+    assert result.returncode == 2 and "--live needs a terminal" in result.stderr, result.stderr

@@ -142,6 +142,7 @@ import ctypes.util
 import errno
 import fcntl
 import fractions
+import io
 import json
 import os
 import plistlib
@@ -795,21 +796,26 @@ class FreqSampler:
         return {slot: (w / busy if busy else 0.0, busy / total) for slot, (w, busy, total) in totals.items() if total}
 
 
-def current_frequencies(window=0.25):
-    """Each unit's busy-weighted MHz over a short window, for status; empty when unreadable."""
+def sample_frequencies(window=0.25):
+    """{unit: (MHz or None when its DVFS table is unknown, busy fraction)}; empty when unreadable."""
     try:
         sampler = FreqSampler(sorted(FREQ_SOURCES))
         time.sleep(0 if sampler.forced else window)
         freqs = sampler.sample()
     except Exception:
-        return ""
+        return {}
+    return {s: (mhz if sampler.forced or sampler.tables.get(s) else None, busy) for s, (mhz, busy) in freqs.items()}
+
+
+def current_frequencies(window=0.25):
+    """Each unit's busy-weighted MHz over a short window, for status; empty when unreadable."""
+    freqs = sample_frequencies(window)
 
     def show(slot, mhz, busy):
         if not busy:
             return "{} idle".format(slot)
         # Without its DVFS table a unit's states are only ordered, not in MHz.
-        known = sampler.forced or sampler.tables.get(slot)
-        return "{} {}{:.0f}% busy".format(slot, "{:.0f} MHz, ".format(mhz) if known else "", 100 * busy)
+        return "{} {}{:.0f}% busy".format(slot, "{:.0f} MHz, ".format(mhz) if mhz is not None else "", 100 * busy)
 
     return "; ".join(show(s, mhz, busy) for s, (mhz, busy) in sorted(freqs.items()))
 
@@ -2322,15 +2328,36 @@ def duration(seconds):
 
 
 class Painter:
-    """Colour for a terminal that wants it, plain text everywhere else, so agents read the same words."""
+    """Colour, aligned labels and bars for a terminal that wants them; plain text everywhere else, so agents
+    and scripts read the same words."""
 
-    CODES = {"green": "32", "yellow": "33", "red": "31", "bold": "1", "dim": "2"}
+    CODES = {"green": "32", "yellow": "33", "red": "31", "cyan": "36", "magenta": "35", "bold": "1", "dim": "2",
+             "header": "1;36"}
 
-    def __init__(self):
-        self.on = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+    def __init__(self, on=None):
+        wants = not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+        self.on = (sys.stdout.isatty() if on is None else on) and wants
 
     def __call__(self, text, style):
         return "\033[{}m{}\033[0m".format(self.CODES[style], text) if self.on else text
+
+    def label(self, name):
+        """`name: `, padded to one column and tinted on a terminal."""
+        return self("{:<10}".format(name + ":"), "cyan") + " " if self.on else name + ": "
+
+    def bar(self, fraction, width=16, high_is_bad=True):
+        """A filled bar on a terminal, green to red as it fills (or empties); nothing in plain text."""
+        if not self.on or fraction is None:
+            return ""
+        fraction = min(1.0, max(0.0, fraction))
+        filled = int(round(fraction * width))
+        level = fraction if high_is_bad else 1 - fraction
+        colour = "green" if level < 0.6 else "yellow" if level < 0.85 else "red"
+        return " " + self("█" * filled, colour) + self("░" * (width - filled), "dim")
+
+    def section(self, title):
+        if self.on:
+            print(self("── {} ".format(title) + "─" * max(0, 40 - len(title)), "header"))
 
 
 def homed(text):
@@ -2373,13 +2400,67 @@ def job_name(job):
 
 
 def cmd_status(args):
+    if args.live is not None:
+        return live_status(args)
     paint = Painter()
-    columns = shutil.get_terminal_size((100, 24)).columns if sys.stdout.isatty() else 160
+    render_status(args, paint, shutil.get_terminal_size((100, 24)).columns if sys.stdout.isatty() else 160)
+    return 0
+
+
+def clip(line, width):
+    """The line cut to `width` visible characters, escape codes kept, so a live frame never wraps."""
+    out, seen = [], 0
+    for part in re.split(r"(\x1b\[[0-9;?]*[a-zA-Z])", line):
+        if part.startswith("\x1b"):
+            out.append(part)
+        elif seen < width:
+            out.append(part[:width - seen])
+            seen += len(part[:width - seen])
+    return "".join(out) + ("\033[0m" if len(re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", line)) > width else "")
+
+
+def live_status(args):
+    """Redraw the coloured status in place every few seconds until Ctrl-C."""
+    if not sys.stdout.isatty():
+        log("--live needs a terminal; run hwgate status without it to print once")
+        return EXIT_USAGE
+    paint, interval = Painter(on=True), max(0.5, args.live)
+    out = sys.stdout
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+
+    # A kill or a closed pane must still give the terminal back.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    # The alternate screen, so quitting leaves the shell's scrollback as it was.
+    out.write("\033[?1049h\033[?25l")
+    try:
+        while True:
+            columns, rows = shutil.get_terminal_size((100, 24))
+            frame = io.StringIO()
+            with contextlib.redirect_stdout(frame):
+                render_status(args, paint, columns)
+            lines = [clip(line, columns) for line in frame.getvalue().rstrip("\n").split("\n")[:max(1, rows - 2)]]
+            footer = paint("hwgate status --live · {} · every {:g}s · Ctrl-C to quit".format(
+                time.strftime("%H:%M:%S"), interval), "dim")
+            out.write("\033[H\033[J" + "\n".join(lines) + "\n\n" + clip(footer, columns))
+            out.flush()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        out.write("\033[?25h\033[?1049l")
+        out.flush()
+    return 0
+
+
+def render_status(args, paint, columns):
     width = None if args.full else max(40, columns - 4)
     state, cooldown, warm_cooldown = read_thermal()
     pause = stable_pause()
     heat = THERMAL_NAMES.get(state, state)
-    line = "thermal: " + paint(heat, "green" if state == NOMINAL else "yellow" if state == FAIR else "red")
+    line = paint.label("thermal") + paint(heat, "green" if state == NOMINAL else "yellow" if state == FAIR else "red")
     if cooldown > 0 and state < SERIOUS:
         line += " (cooling down, {:.0f}s left)".format(cooldown)
     elif warm_cooldown > 0 and state == NOMINAL and not pause:
@@ -2392,17 +2473,25 @@ def cmd_status(args):
     reading = battery()
     if reading:
         hold, refused = battery_hold(reading, record=False)
-        print(paint(hold, "red" if refused else "yellow") if hold else "battery: {:.0f}%, {}".format(
-            reading[0], {"charging": "charging", "power": "on power, not charging"}.get(reading[1], "on battery")))
+        print(paint(hold, "red" if refused else "yellow") if hold else "{}{:.0f}%{}, {}".format(
+            paint.label("battery"), reading[0], paint.bar(reading[0] / 100, 10, high_is_bad=False),
+            {"charging": "charging", "power": "on power, not charging"}.get(reading[1], "on battery")))
     watts = power()
     if watts:
-        print(power_text(watts))
+        print(paint.label("power") + power_text(watts)[len("power: "):])
     ceilings = freq_ceilings()
-    if ceilings:
-        print("hardware max: " + ", ".join("{} {:.0f} MHz".format(s, ceilings[s]) for s in sorted(ceilings)))
-    now_line = current_frequencies()
-    if now_line:
-        print("frequency now: " + now_line)
+    if paint.on:
+        # One line per unit: its clock against the hardware maximum, and how busy it is.
+        for unit, (mhz, busy) in sorted(sample_frequencies().items()):
+            top = ceilings.get(unit)
+            clock = "{:>4.0f}{} MHz".format(mhz, " / {:.0f}".format(top) if top else "") if mhz is not None else "?"
+            print(paint.label(unit) + "{:<16}".format(clock) + paint.bar(busy) + " {:>3.0f}% busy".format(100 * busy))
+    else:
+        if ceilings:
+            print("hardware max: " + ", ".join("{} {:.0f} MHz".format(s, ceilings[s]) for s in sorted(ceilings)))
+        now_line = current_frequencies()
+        if now_line:
+            print("frequency now: " + now_line)
     # Read before the lock, as run does: an unreadable lease is charged the whole budget,
     # and working that out may ask sysctl, which nothing should wait on under the lock.
     cpu_budget()
@@ -2416,13 +2505,16 @@ def cmd_status(args):
         leases = []
     else:
         # What declaring jobs hold, not what the machine is using.
-        print("budget: {}/{} cores declared".format(sum(lease["cpus"] for lease in leases), cpu_budget()))
+        declared = sum(lease["cpus"] for lease in leases)
+        print("{}{}/{} cores declared{}".format(paint.label("budget"), declared, cpu_budget(),
+                                               paint.bar(declared / cpu_budget())))
         try:
             total, available, compressible = memory()
         except Exception as e:
             print(paint("memory: unknown ({})".format(e), "yellow"))
         else:
-            print("memory: {} of {} available, plus {} of swap allowance for --mem jobs; jobs claim {}, use {}".format(
+            print("{}{}{} of {} available, plus {} of swap allowance for --mem jobs; jobs claim {}, use {}".format(
+                paint.label("memory"), paint.bar(1 - available / total)[1:] + " " if paint.on else "",
                 gib(available), gib(total), gib(mem_allowance(total, compressible)), gib(sum(lease["mem"] for lease in leases if lease["mem"] != UNREADABLE_MEM)),
                 gib(sum(using.values()))))
     if fan_helper_installed():
@@ -2433,13 +2525,14 @@ def cmd_status(args):
             print(paint("fans: unknown ({})".format(e), "yellow"))
         else:
             if pinned and fans_held():
-                print("fans: pinned {}".format(fan_level(live_percent(report))))
+                print(paint.label("fans") + paint("pinned {}".format(fan_level(live_percent(report))), "magenta"))
             elif pinned:
                 # Only a wrapper killed outright skips handing them back.
                 print(paint("fans: pinned {} with no --stable run; restore with: {} auto".format(
                     fan_level(live_percent(report)), " ".join(FAN_CMD)), "red"))
 
     print()
+    paint.section("slots")
     # Each job once, however many slots it holds; keyed by pid, so a holder known only from an
     # info file left by a version without leases is not listed twice either.
     jobs = {}
@@ -2449,15 +2542,17 @@ def cmd_status(args):
         shared_fd = None if fd is not None else try_lock(slot, shared=True)
         if fd is not None:
             os.close(fd)
-            line = "{}: {}".format(slot, paint("free", "green"))
+            line = paint.label(slot) + paint("free", "green")
         elif shared_fd is not None:
             os.close(shared_fd)
-            line = "{}: {}".format(slot, paint("{} of {} jobs".format(slot_occupants(slot, leases), SLOT_PARALLEL), "yellow"))
+            seats = slot_occupants(slot, leases)
+            line = paint.label(slot) + paint("{} of {} jobs".format(seats, SLOT_PARALLEL), "yellow") + paint.bar(
+                seats / SLOT_PARALLEL, SLOT_PARALLEL)
         else:
             info = None if holders else read_info(slot)
             if info:
                 holders = [dict(info, path="info:" + slot, slots=info.get("slots") or [slot], shared=[])]
-            line = "{}: {}".format(slot, paint("busy", "red")) + ("" if holders else " (holder unknown)")
+            line = paint.label(slot) + paint("busy", "red") + ("" if holders else " (holder unknown)")
         for holder in holders:
             jobs.setdefault(holder.get("child_pid") or holder["path"], holder)
         if holders:
@@ -2474,7 +2569,9 @@ def cmd_status(args):
     waiters = sorted(read_queue(), key=lambda w: (-w.get("priority", 0), bool(w.get("stable")), w.get("since", 0)))
     if waiters:
         print()
-        print("queue: {} waiting{}".format(len(waiters), ", in the order they start among jobs needing the same"
+        paint.section("queue · {} waiting".format(len(waiters)))
+        if not paint.on:
+            print("queue: {} waiting{}".format(len(waiters), ", in the order they start among jobs needing the same"
                                            " slot (and among --stable jobs, which run one at a time): by priority,"
                                            " then jobs without --stable, then earliest arrival"
                                            if len(waiters) > 1 else ""))
@@ -2489,12 +2586,14 @@ def cmd_status(args):
             if waiter.get("ahead"):
                 bits.append(paint("waiting for a whole slot, so new sharers hold back", "yellow"))
             print("  {}: {}".format(paint("pid {}".format(waiter.get("pid")), "bold"), ", ".join(bits)))
-            print("      " + one_line(waiter.get("reason", ""), None if width is None else width - 2))
+            print("      " + paint(one_line(waiter.get("reason", ""), None if width is None else width - 2), "yellow"))
             if waiter.get("cmd"):
                 print("      " + shorten_command(waiter["cmd"], waiter.get("cwd"), None if width is None else width - 2))
-    for job in jobs.values():
+    for i, job in enumerate(jobs.values()):
         print()
-        bits = [paint("--stable", "bold")] if job.get("stable") else []
+        if i == 0:
+            paint.section("jobs")
+        bits = [paint("--stable", "magenta")] if job.get("stable") else []
         if job["slots"]:
             verb = "shares" if set(job["slots"]) <= set(job.get("shared", ())) else "holds"
             bits.append("{} {}".format(verb, "+".join(s for s in SLOTS if s in job["slots"])))
@@ -2517,10 +2616,9 @@ def cmd_status(args):
             bits.append(paint("wrapper gone", "red"))
         print("{}: {}".format(paint(job_name(job), "bold"), ", ".join(bits)))
         if job.get("child_pid") and job.get("cmd"):
-            print("    " + shorten_command(job["cmd"], job.get("cwd"), width))
+            print("    " + paint(shorten_command(job["cmd"], job.get("cwd"), width), "green"))
         if job.get("cwd"):
             print("    " + paint("in " + shorten_path(job["cwd"], None if width is None else width - 3), "dim"))
-    return 0
 
 
 def cmd_pause_stable(args):
@@ -2637,6 +2735,8 @@ def main():
     run.add_argument("command", nargs=argparse.REMAINDER)
     status = sub.add_parser("status", help="show thermal state and who holds each slot")
     status.add_argument("--full", action="store_true", help="print each job's whole command instead of one line of it")
+    status.add_argument("--live", "-w", nargs="?", type=float, const=2.0, metavar="SECONDS",
+                        help="redraw a coloured status in place every SECONDS (default 2) until Ctrl-C")
     pause = sub.add_parser("pause-stable", help="keep new --stable jobs waiting until resume-stable; running jobs go on")
     pause.add_argument("--reason", default="", help="shown to waiting jobs and in status")
     sub.add_parser("resume-stable", help="let --stable jobs start again")
