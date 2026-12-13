@@ -719,25 +719,47 @@ class FreqSampler:
         ):
             fn.restype, fn.argtypes = res, args
         self.cf, self.ior = cf, ior
+        # Everything created here is released by close(): a subscription left open holds a kernel
+        # resource, and enough of them make every later one fail, machine-wide.
+        self.owned = []
         self.prefixes = {FREQ_SOURCES[s][2]: s for s in slots}
         channels = None
         for group, subgroup in [FREQ_SOURCES[slot][:2] for slot in slots] + [e[:2] for e in extra]:
             found = ior.IOReportCopyChannelsInGroup(self._cfstr(group), self._cfstr(subgroup), 0, 0, 0)
+            self.owned.append(found)
             if channels is None:
                 channels = found
             else:
                 ior.IOReportMergeChannels(channels, found, None)
         self.channels = cf.CFDictionaryCreateMutableCopy(None, 0, channels)
+        self.owned.append(self.channels)
         subscribed = vp()
         self.sub = ior.IOReportCreateSubscription(None, self.channels, ctypes.byref(subscribed), 0, None)
         if not self.sub:
+            self.close()
             raise OSError("IOReport subscription failed")
         self.subscribed = subscribed
+        self.owned += [self.sub, subscribed.value]
         self.key = self._cfstr("IOReportChannels")
         self.last = ior.IOReportCreateSamples(self.sub, self.subscribed, None)
 
+    def close(self):
+        if self.forced or not getattr(self, "owned", None):
+            return
+        # Forgotten before any is released, so an interrupt part way leaks the rest rather than freeing one twice.
+        refs, self.owned, self.last = self.owned + [getattr(self, "last", None)], [], None
+        for ref in refs:
+            if ref:
+                self.cf.CFRelease(ref)
+
+    def __del__(self):
+        with contextlib.suppress(Exception):
+            self.close()
+
     def _cfstr(self, text):
-        return self.cf.CFStringCreateWithCString(None, text.encode(), self.UTF8)
+        ref = self.cf.CFStringCreateWithCString(None, text.encode(), self.UTF8)
+        self.owned.append(ref)
+        return ref
 
     def _pystr(self, ref):
         buf = ctypes.create_string_buffer(128)
@@ -769,9 +791,20 @@ class FreqSampler:
                 return {slot: tuple(v) for slot, v in json.load(f).items()}
         cf, ior = self.cf, self.ior
         current = ior.IOReportCreateSamples(self.sub, self.subscribed, None)
-        delta = ior.IOReportCreateSamplesDelta(self.last, current, None)
-        cf.CFRelease(self.last)
-        self.last = current
+        # Swapped before the release, so an interrupt in between leaks one sample rather than freeing it twice.
+        previous, self.last = self.last, current
+        delta = ior.IOReportCreateSamplesDelta(previous, current, None) if previous and current else None
+        if previous:
+            cf.CFRelease(previous)
+        if not delta:
+            raise OSError("IOReport returned no sample")
+        try:
+            return self._busy_mhz(delta)
+        finally:
+            cf.CFRelease(delta)
+
+    def _busy_mhz(self, delta):
+        cf, ior = self.cf, self.ior
         totals = {slot: [0.0, 0.0, 0.0] for slot in self.prefixes.values()}  # weighted MHz, busy, all
         items = cf.CFDictionaryGetValue(delta, self.key)
         for i in range(cf.CFArrayGetCount(items) if items else 0):
@@ -791,19 +824,26 @@ class FreqSampler:
                 acc[0] += residency * mhz
                 acc[1] += residency
                 level += 1
-        cf.CFRelease(delta)
         # A unit with no residency at all has no channel here, which is not the same as idle.
         return {slot: (w / busy if busy else 0.0, busy / total) for slot, (w, busy, total) in totals.items() if total}
 
 
-def sample_frequencies(window=0.25):
-    """{unit: (MHz or None when its DVFS table is unknown, busy fraction)}; empty when unreadable."""
+def sample_frequencies(window=0.25, sampler=None):
+    """{unit: (MHz or None when its DVFS table is unknown, busy fraction)}; empty when unreadable.
+
+    A sampler passed in is kept open and measures since its previous sample; otherwise one is made and closed.
+    """
+    own = sampler is None
     try:
-        sampler = FreqSampler(sorted(FREQ_SOURCES))
-        time.sleep(0 if sampler.forced else window)
+        if own:
+            sampler = FreqSampler(sorted(FREQ_SOURCES))
+            time.sleep(0 if sampler.forced else window)
         freqs = sampler.sample()
     except Exception:
         return {}
+    finally:
+        if own and sampler is not None:
+            sampler.close()
     return {s: (mhz if sampler.forced or sampler.tables.get(s) else None, busy) for s, (mhz, busy) in freqs.items()}
 
 
@@ -2433,6 +2473,12 @@ def live_status(args):
     # A kill or a closed pane must still give the terminal back.
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
+    # One subscription for the whole session, each frame measuring since the last, rather than one per frame.
+    try:
+        sampler = FreqSampler(sorted(FREQ_SOURCES))
+        time.sleep(0 if sampler.forced else 0.25)
+    except Exception:
+        sampler = None
     # The alternate screen, so quitting leaves the shell's scrollback as it was.
     out.write("\033[?1049h\033[?25l")
     try:
@@ -2440,7 +2486,7 @@ def live_status(args):
             columns, rows = shutil.get_terminal_size((100, 24))
             frame = io.StringIO()
             with contextlib.redirect_stdout(frame):
-                render_status(args, paint, columns)
+                render_status(args, paint, columns, sampler)
             lines = [clip(line, columns) for line in frame.getvalue().rstrip("\n").split("\n")[:max(1, rows - 2)]]
             footer = paint("hwgate status --live · {} · every {:g}s · Ctrl-C to quit".format(
                 time.strftime("%H:%M:%S"), interval), "dim")
@@ -2452,10 +2498,12 @@ def live_status(args):
     finally:
         out.write("\033[?25h\033[?1049l")
         out.flush()
+        if sampler is not None:
+            sampler.close()
     return 0
 
 
-def render_status(args, paint, columns):
+def render_status(args, paint, columns, sampler=None):
     width = None if args.full else max(40, columns - 4)
     state, cooldown, warm_cooldown = read_thermal()
     pause = stable_pause()
@@ -2482,7 +2530,7 @@ def render_status(args, paint, columns):
     ceilings = freq_ceilings()
     if paint.on:
         # One line per unit: its clock against the hardware maximum, and how busy it is.
-        for unit, (mhz, busy) in sorted(sample_frequencies().items()):
+        for unit, (mhz, busy) in sorted(sample_frequencies(sampler=sampler).items()):
             top = ceilings.get(unit)
             clock = "{:>4.0f}{} MHz".format(mhz, " / {:.0f}".format(top) if top else "") if mhz is not None else "?"
             print(paint.label(unit) + "{:<16}".format(clock) + paint.bar(busy) + " {:>3.0f}% busy".format(100 * busy))
