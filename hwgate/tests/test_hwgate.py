@@ -94,6 +94,7 @@ def gate(tmp_path):
         env["HWGATE_FORCE_THERMAL"] = "0"
         env["HWGATE_FORCE_BATTERY"] = "none"
         env["HWGATE_FORCE_BACKUP"] = "0"
+        env["HWGATE_FORCE_PRESSURE"] = "1"
         env["HWGATE_FORCE_POWER"] = "null"
         # Once the real helper is installed, every --stable test would spin the fans up.
         env["HWGATE_FAN_CMD"] = ""
@@ -2794,3 +2795,53 @@ def test_live_status_fits_a_narrow_terminal(gate):
 def test_live_status_needs_a_terminal(gate):
     result = gate("status", "--live")
     assert result.returncode == 2 and "--live needs a terminal" in result.stderr, result.stderr
+
+
+ALLOCATE = "import time; b = bytearray(400 << 20); b[::4096] = b'x' * len(b[::4096]); print('allocated', flush=True); time.sleep({})"
+
+
+@pytest.mark.parametrize("claim, pressure, killed", [
+    ("0.1G", "2", True),    # over its claim under pressure
+    ("0.1G", "4", True),    # over its claim at critical pressure
+    ("0.1G", "1", False),   # over its claim, but memory is plentiful
+    ("2G", "4", False),     # within its claim, even at critical pressure
+], ids=["underclaimed-under-pressure", "underclaimed-critical", "underclaimed-no-pressure", "within-claim"])
+def test_a_job_over_its_claim_is_killed_only_under_memory_pressure(gate, claim, pressure, killed):
+    result = gate("run", "--needs", "cpu", "--cpus", "1", "--mem", claim, "--", sys.executable, "-c", ALLOCATE.format(4),
+                  HWGATE_FORCE_PRESSURE=pressure, HWGATE_FORCE_MEMORY="64,40")
+    assert "allocated" in result.stdout, result.stderr
+    if killed:
+        assert result.returncode == 82 and "OOM: killed" in result.stderr and "claimed --mem 0.1 GiB" in result.stderr, result.stderr
+    else:
+        assert result.returncode == 0 and "OOM" not in result.stderr, result.stderr
+
+
+def test_a_nested_jobs_memory_counts_against_the_outer_claim(gate):
+    # The nested job takes the gpu slot, so it runs in a process group of its own.
+    inner = [sys.executable, str(HWGATE), "run", "--needs", "gpu", "--", sys.executable, "-c", ALLOCATE.format(30)]
+    result = gate("run", "--needs", "cpu", "--cpus", "1", "--mem", "0.1G", "--", *inner,
+                  HWGATE_FORCE_PRESSURE="2", HWGATE_FORCE_MEMORY="64,40")
+    assert result.returncode == 82 and "OOM: killed" in result.stderr, result.stderr
+
+
+def pid_running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_killed_job_takes_a_nested_job_that_ignores_sigterm_with_it(gate, tmp_path):
+    pidfile = tmp_path / "inner.pid"
+    stubborn = "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({!r}, 'w').write(str(os.getpid())); time.sleep(60)".format(str(pidfile))
+    # The inner wrapper forwards SIGTERM, but its job ignores it, so the outer grace runs out and SIGKILL takes the wrapper.
+    inner = [sys.executable, str(HWGATE), "run", "--needs", "gpu", "--", sys.executable, "-c", stubborn]
+    result = gate("run", "--needs", "cpu", "--cpus", "1", "--timeout", "3", "--", *inner)
+    assert result.returncode == 124, result.stderr
+    pid = int(pidfile.read_text())
+    for _ in range(50):
+        if not pid_running(pid):
+            break
+        time.sleep(0.1)
+    assert not pid_running(pid), "the nested job outlived its parent"

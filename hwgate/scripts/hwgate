@@ -27,7 +27,9 @@ claim that would not fit even once every running hwgate job had exited is
 refused with exit 81. Jobs without --mem, jobs inside another gated job (whose
 memory counts towards that job's claim) and --user-override are not checked.
 Memory macOS has compressed counts at its full size, so a job whose pages are
-compressed reads as having spent that much of its claim.
+compressed reads as having spent that much of its claim. A running --mem job
+that uses more than it claimed while macOS reports memory pressure (warn or
+critical) is killed with exit 82, before memory nobody reserved freezes the Mac.
 
 --user-override INSTRUCTION is the user's way past all of this, and only the
 user's: an agent passes it only when the user explicitly told it to take the
@@ -169,6 +171,7 @@ EXIT_PREEMPTED = 78
 EXIT_UNQUALIFIED = 79
 EXIT_KILLED = 80
 EXIT_NO_MEMORY = 81
+EXIT_OOM = 82
 # Next to a lease: why its job was killed, a --user-override instruction or a kill reason in JSON.
 PREEMPTED = ".preempted"
 # Held by the one running --stable job, beside its slots.
@@ -577,6 +580,38 @@ def memory():
     total, page, pages = vm_counts()
     available = pages["free"] + pages["file"] + pages["purgeable"]
     return total, min(total, available * page), max(0, pages["app"] - pages["purgeable"]) * page + pages["compressed"]
+
+
+def memory_pressure():
+    """macOS's own memory pressure: 1 normal, 2 warn, 4 critical; 1 when unreadable."""
+    forced = os.environ.get("HWGATE_FORCE_PRESSURE")
+    if forced is not None:
+        return int(forced)
+    return sysctl("kern.memorystatus_vm_pressure_level") or 1
+
+
+PRESSURE_WARN = 2
+
+
+def tree_footprint(pgid):
+    """A job's footprint with its nested jobs', which run in groups of their own but count towards its claim."""
+    return sum(group_footprint(g) for g in {pgid} | nested_groups(pgid))
+
+
+def nested_groups(pgid):
+    """The process groups of jobs started inside this one that took slots of their own."""
+    groups = set()
+    directory = os.path.join(STATE_DIR, "leases")
+    for name in os.listdir(directory) if os.path.isdir(directory) else ():
+        if name.endswith(".json"):
+            try:
+                with open(os.path.join(directory, name)) as f:
+                    lease = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if lease.get("within") == pgid and isinstance(lease.get("pgid"), int) and lease["pgid"] != pgid:
+                groups.add(lease["pgid"])
+    return groups
 
 
 def mem_allowance(total, compressible):
@@ -2006,12 +2041,16 @@ def kill_group(pgid, sig):
 
 
 def terminate(proc):
+    # Read first: a nested job's wrapper killed before it forwards the signal would leave its own group running.
+    nested = nested_groups(proc.pid)
     kill_group(proc.pid, signal.SIGTERM)
     try:
         proc.wait(timeout=KILL_GRACE)
     except subprocess.TimeoutExpired:
         kill_group(proc.pid, signal.SIGKILL)
         proc.wait()
+    for group in nested:
+        kill_group(group, signal.SIGKILL)
 
 
 def write_info(slot, info):
@@ -2285,6 +2324,18 @@ def run_once(args):
                 reason = watch.check(now_state) if watch else None
                 if fans:
                     fans.observe(watch.busy, now_state)
+                if not reason and mem and tree_footprint(proc.pid) > mem and memory_pressure() >= PRESSURE_WARN:
+                    # Only once the machine itself is under pressure: overshooting a claim is harmless while
+                    # memory is plentiful, but a job taking memory nobody reserved is what can freeze the Mac.
+                    # Read again, as the pressure check takes a moment and the job may have freed it or exited.
+                    used = tree_footprint(proc.pid)
+                    if used > mem and proc.poll() is None:
+                        log("OOM: killed after {:.0f}s: the job uses {} but claimed --mem {}, and macOS reports memory"
+                            " pressure. Treat its partial results as invalid; rerun it with a --mem that covers its"
+                            " peak.".format(time.time() - info["started"], gib(used), gib(mem)))
+                        terminate(proc)
+                        rc, ended_by = EXIT_OOM, "oom"
+                        break
                 if not reason and next_backup_check and time.time() >= next_backup_check:
                     next_backup_check = time.time() + BACKUP_POLL
                     if backup_running():
@@ -2769,7 +2820,7 @@ def main():
     run = sub.add_parser("run", help="run a command once its slots are free and the machine is cool enough")
     run.add_argument("--needs", type=parse_slots, required=True, help="gpu, cpu, or gpu,cpu")
     run.add_argument("--cpus", type=positive_int, help="cores this job will use: charges that many to the cpu budget instead of a share of the pool, so honest declarations fit more work on the machine")
-    run.add_argument("--mem", type=mem_size, help="memory the job needs at its peak, e.g. 24G or 512M (a bare number is GiB): it starts once that fits in available memory plus a swap allowance of 8 GiB (at most 20%% of RAM, and no more than the app memory compression could free), less what running jobs claimed and have not yet allocated and what --mem jobs waiting ahead of it (by priority, then jobs without --stable, then arrival) claim; exit 81 if it could not fit even after every running hwgate job exits. Not checked inside another gated job (claim on the outermost one) or with --user-override")
+    run.add_argument("--mem", type=mem_size, help="memory the job needs at its peak, e.g. 24G or 512M (a bare number is GiB): it starts once that fits in available memory plus a swap allowance of 8 GiB (at most 20%% of RAM, and no more than the app memory compression could free), less what running jobs claimed and have not yet allocated and what --mem jobs waiting ahead of it (by priority, then jobs without --stable, then arrival) claim; exit 81 if it could not fit even after every running hwgate job exits; killed with exit 82 if it uses more than it claimed while macOS reports memory pressure. Not checked inside another gated job (claim on the outermost one) or with --user-override")
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds before the job is killed; 0 disables (default %(default)s)")
     run.add_argument("--priority", type=int, default=0, help="while a waiting job with a higher priority needs a slot this job needs, or both are --stable, this one does not start, and a higher-priority --mem waiter keeps its claim free from this one's --mem; equal priorities keep the usual order (default %(default)s)")
     run.add_argument("--max-wait", type=float, default=0, help="seconds to wait for admission before exiting 75; 0 waits forever")
