@@ -2845,3 +2845,16 @@ def test_a_killed_job_takes_a_nested_job_that_ignores_sigterm_with_it(gate, tmp_
             break
         time.sleep(0.1)
     assert not pid_running(pid), "the nested job outlived its parent"
+
+
+
+@pytest.mark.parametrize("total, killed", [("1", True), ("64", False)], ids=["over-a-quarter", "under-a-quarter"])
+def test_a_job_without_mem_is_held_to_a_quarter_of_ram(gate, total, killed):
+    # 400 MiB is over a quarter of a 1 GiB machine and well under a quarter of 64 GiB.
+    result = gate("run", "--needs", "cpu", "--cpus", "1", "--", sys.executable, "-c", ALLOCATE.format(4),
+                  HWGATE_FORCE_PRESSURE="2", HWGATE_FORCE_MEMORY="{},0.5".format(total))
+    assert "allocated" in result.stdout, result.stderr
+    if killed:
+        assert result.returncode == 82 and "named no --mem, so its limit is 25% of RAM, 0.2 GiB" in result.stderr, result.stderr
+    else:
+        assert result.returncode == 0 and "OOM" not in result.stderr, result.stderr

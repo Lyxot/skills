@@ -30,6 +30,8 @@ Memory macOS has compressed counts at its full size, so a job whose pages are
 compressed reads as having spent that much of its claim. A running --mem job
 that uses more than it claimed while macOS reports memory pressure (warn or
 critical) is killed with exit 82, before memory nobody reserved freezes the Mac.
+A job without --mem is held to DEFAULT_MEM_SHARE of RAM the same way; that
+limit is not a claim, so admission does not count it.
 
 --user-override INSTRUCTION is the user's way past all of this, and only the
 user's: an agent passes it only when the user explicitly told it to take the
@@ -591,6 +593,17 @@ def memory_pressure():
 
 
 PRESSURE_WARN = 2
+# The OOM limit of a job that names no --mem: this share of RAM. It is not a claim, so admission ignores it.
+DEFAULT_MEM_SHARE = 0.25
+
+
+def default_mem_limit():
+    # Only the total is needed, so a failed read of the VM counters does not drop the limit.
+    try:
+        total = memory()[0] if os.environ.get("HWGATE_FORCE_MEMORY") is not None else sysctl("hw.memsize")
+        return int((total or 0) * DEFAULT_MEM_SHARE)
+    except Exception:
+        return 0
 
 
 def tree_footprint(pgid):
@@ -2254,6 +2267,8 @@ def run_once(args):
         log("gave up after waiting {}s; nothing was started".format(args.max_wait))
         return EXIT_GAVE_UP
     lease_fd, lease_file, within = lease
+    # Read before the job starts, so publishing its group for nested jobs waits on nothing.
+    default_limit = default_mem_limit() if within is None and override is None else 0
     slots = [s for s in fds if s in SLOTS]
 
     env = declared_env(dict(os.environ), args)
@@ -2267,6 +2282,8 @@ def run_once(args):
     proc = subprocess.Popen(
         command, env=env, start_new_session=True, pass_fds=tuple(fds.values()) + (lease_fd,))
     mem = 0 if within is not None else mem  # admission found it nested, so its claim is its parent's
+    # Nested jobs count towards their parent's limit, and --user-override is never stopped.
+    limit = mem or default_limit
     # The group goes in at once, before ps is asked anything: a nested hwgate the job starts right away
     # finds its parent by it, and a job allocating now is counted. Without a deadline nothing reaps it.
     write_lease(lease_fd, {"wrapper_pid": os.getpid(), "child_pid": proc.pid, "pgid": proc.pid, "cmd": " ".join(command),
@@ -2324,15 +2341,16 @@ def run_once(args):
                 reason = watch.check(now_state) if watch else None
                 if fans:
                     fans.observe(watch.busy, now_state)
-                if not reason and mem and tree_footprint(proc.pid) > mem and memory_pressure() >= PRESSURE_WARN:
+                if not reason and limit and tree_footprint(proc.pid) > limit and memory_pressure() >= PRESSURE_WARN:
                     # Only once the machine itself is under pressure: overshooting a claim is harmless while
                     # memory is plentiful, but a job taking memory nobody reserved is what can freeze the Mac.
                     # Read again, as the pressure check takes a moment and the job may have freed it or exited.
                     used = tree_footprint(proc.pid)
-                    if used > mem and proc.poll() is None:
-                        log("OOM: killed after {:.0f}s: the job uses {} but claimed --mem {}, and macOS reports memory"
-                            " pressure. Treat its partial results as invalid; rerun it with a --mem that covers its"
-                            " peak.".format(time.time() - info["started"], gib(used), gib(mem)))
+                    if used > limit and proc.poll() is None:
+                        log("OOM: killed after {:.0f}s: the job uses {} but {}, and macOS reports memory pressure."
+                            " Treat its partial results as invalid; rerun it with a --mem that covers its peak.".format(
+                                time.time() - info["started"], gib(used), "claimed --mem " + gib(mem) if mem else
+                                "named no --mem, so its limit is {:.0%} of RAM, {}".format(DEFAULT_MEM_SHARE, gib(limit))))
                         terminate(proc)
                         rc, ended_by = EXIT_OOM, "oom"
                         break
@@ -2820,7 +2838,7 @@ def main():
     run = sub.add_parser("run", help="run a command once its slots are free and the machine is cool enough")
     run.add_argument("--needs", type=parse_slots, required=True, help="gpu, cpu, or gpu,cpu")
     run.add_argument("--cpus", type=positive_int, help="cores this job will use: charges that many to the cpu budget instead of a share of the pool, so honest declarations fit more work on the machine")
-    run.add_argument("--mem", type=mem_size, help="memory the job needs at its peak, e.g. 24G or 512M (a bare number is GiB): it starts once that fits in available memory plus a swap allowance of 8 GiB (at most 20%% of RAM, and no more than the app memory compression could free), less what running jobs claimed and have not yet allocated and what --mem jobs waiting ahead of it (by priority, then jobs without --stable, then arrival) claim; exit 81 if it could not fit even after every running hwgate job exits; killed with exit 82 if it uses more than it claimed while macOS reports memory pressure. Not checked inside another gated job (claim on the outermost one) or with --user-override")
+    run.add_argument("--mem", type=mem_size, help="memory the job needs at its peak, e.g. 24G or 512M (a bare number is GiB): it starts once that fits in available memory plus a swap allowance of 8 GiB (at most 20%% of RAM, and no more than the app memory compression could free), less what running jobs claimed and have not yet allocated and what --mem jobs waiting ahead of it (by priority, then jobs without --stable, then arrival) claim; exit 81 if it could not fit even after every running hwgate job exits; killed with exit 82 if it uses more than it claimed (a quarter of RAM without --mem) while macOS reports memory pressure. Not checked inside another gated job (claim on the outermost one) or with --user-override")
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds before the job is killed; 0 disables (default %(default)s)")
     run.add_argument("--priority", type=int, default=0, help="while a waiting job with a higher priority needs a slot this job needs, or both are --stable, this one does not start, and a higher-priority --mem waiter keeps its claim free from this one's --mem; equal priorities keep the usual order (default %(default)s)")
     run.add_argument("--max-wait", type=float, default=0, help="seconds to wait for admission before exiting 75; 0 waits forever")
