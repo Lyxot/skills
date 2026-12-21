@@ -2869,3 +2869,22 @@ def test_jobs_carry_their_agent_into_status_and_their_children(gate, tmp_path):
     assert "alpha: 1 running, 0 waiting" in status, status
     assert "agent alpha" in status and "agent beta" in status, status
     assert seen.read_text().strip() == "alpha"
+
+
+
+def test_each_job_is_recorded_in_history(gate):
+    assert gate("run", "--needs", "cpu", "--cpus", "1", "--agent", "alpha", "--", "sh", "-c", "sleep 1; exit 3").returncode == 3
+    entry = json.loads((gate.leases.parent / "history.jsonl").read_text().splitlines()[-1])
+    assert entry["agent"] == "alpha" and entry["needs"] == ["cpu"] and entry["rc"] == 3, entry
+    assert entry["ran"] >= 1 and entry["waited"] >= 0 and entry["ended_by"] is None, entry
+
+
+def test_history_keeps_only_the_newest_records(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(hw, "HISTORY_KEEP", 3)
+    monkeypatch.setattr(hw, "HISTORY_TRIM_BYTES", 100)
+    for i in range(10):
+        hw.record_history({"n": i})
+    kept = [json.loads(line)["n"] for line in (tmp_path / "history.jsonl").read_text().splitlines()]
+    assert kept[-1] == 9 and len(kept) <= 4, kept

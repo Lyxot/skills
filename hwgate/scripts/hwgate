@@ -608,6 +608,36 @@ def default_mem_limit():
         return 0
 
 
+# Jobs recorded in STATE_DIR/history.jsonl, one JSON line each; the oldest are dropped past HISTORY_KEEP.
+HISTORY_KEEP = 20000
+HISTORY_TRIM_BYTES = 16 << 20
+
+
+def record_history(entry):
+    """Append how a job went (wait, run time, peak memory, how it ended), for tuning the queue later."""
+    path = os.path.join(STATE_DIR, "history.jsonl")
+    entry = dict(entry, time=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    try:
+        while True:
+            with open(path, "a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                # A trim may have replaced the file while this waited for the lock: write to the current one.
+                if os.fstat(f.fileno()).st_ino != os.stat(path).st_ino:
+                    continue
+                f.write(json.dumps(entry) + "\n")
+                f.flush()
+                if os.fstat(f.fileno()).st_size > HISTORY_TRIM_BYTES:
+                    with open(path) as old:
+                        kept = old.readlines()[-HISTORY_KEEP:]
+                    staged = "{}.{}.tmp".format(path, os.getpid())
+                    with open(staged, "w") as new:
+                        new.writelines(kept)
+                    os.replace(staged, path)
+                return
+    except OSError as e:
+        log("cannot record this job in history.jsonl ({})".format(e))
+
+
 def tree_footprint(pgid):
     """A job's footprint with its nested jobs', which run in groups of their own but count towards its claim."""
     return sum(group_footprint(g) for g in {pgid} | nested_groups(pgid))
@@ -2262,6 +2292,7 @@ def run_once(args):
         os.execvpe(command[0], command, env)
     want = max(0, want - held_cpus)
 
+    queued_at = time.time()
     fds, lease, share, state = acquire(needs, want, held, args.max_wait, args.stable, override,
                                        queued={"cmd": " ".join(command), "cwd": os.getcwd(), "agent": args.agent},
                                        priority=args.priority, mem=mem, backup=args.backup_abort and override is None)
@@ -2329,6 +2360,7 @@ def run_once(args):
     fans = start_run_fans() if watch else None
     # What hwgate itself did to end the job; the job's own exit code can collide with hwgate's.
     ended_by = None
+    peak = 0
     next_backup_check = time.time() + BACKUP_POLL if args.backup_abort and override is None else None
     try:
         while True:
@@ -2346,7 +2378,9 @@ def run_once(args):
                 reason = watch.check(now_state) if watch else None
                 if fans:
                     fans.observe(watch.busy, now_state)
-                if not reason and limit and tree_footprint(proc.pid) > limit and memory_pressure() >= PRESSURE_WARN:
+                used = tree_footprint(proc.pid) if limit else 0
+                peak = max(peak, used)
+                if not reason and used > limit and memory_pressure() >= PRESSURE_WARN:
                     # Only once the machine itself is under pressure: overshooting a claim is harmless while
                     # memory is plentiful, but a job taking memory nobody reserved is what can freeze the Mac.
                     # Read again, as the pressure check takes a moment and the job may have freed it or exited.
@@ -2427,6 +2461,10 @@ def run_once(args):
                 pass
         for fd in list(fds.values()) + [lease_fd]:
             os.close(fd)
+    record_history({"agent": args.agent, "cmd": info["cmd"], "cwd": info["cwd"], "needs": sorted(needs),
+                    "cpus": want, "mem": mem, "peak": peak, "stable": args.stable, "priority": args.priority,
+                    "waited": round(info["started"] - queued_at, 1), "ran": round(time.time() - info["started"], 1),
+                    "rc": 128 - rc if rc < 0 else rc, "ended_by": ended_by})
     if ended_by == "backup" and args.rerunnable:
         return RERUN
     return 128 - rc if rc < 0 else rc
