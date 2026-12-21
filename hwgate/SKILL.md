@@ -1,6 +1,6 @@
 ---
 name: hwgate
-description: Run GPU and heavy CPU work through the machine-wide hwgate scheduler so agents on this machine take turns and back off when the Mac is hot. Use before running anything that touches MLX or Metal (`*_metal.py` tests, training, inference, benchmarks) or loads many cores (`pytest -n`, builds, CPU-bound scripts). Benchmarks and speed comparisons run one `--stable` job per case or A/B pair, never one around the whole sweep. Also use when a job is stuck waiting for a slot, or to see who is holding the GPU. Taking a busy slot with `--user-override` is only for when the user explicitly says so.
+description: Run GPU and heavy CPU work through the machine-wide hwgate scheduler so agents on this machine take turns and back off when the Mac is hot. Use before running anything that touches MLX or Metal (`*_metal.py` tests, training, inference, benchmarks) or loads many cores (`pytest -n`, builds, CPU-bound scripts). Benchmarks and speed comparisons run one `--stable` job per case or A/B pair, never one around the whole sweep. Queue every job at once, each its own run named with `--agent`, and wait for each. Also use when a job is stuck waiting for a slot, or to see who is holding the GPU. Taking a busy slot with `--user-override` is only for when the user explicitly says so.
 ---
 
 # hwgate
@@ -14,12 +14,20 @@ Several agents share this Mac. `hwgate` admits heavy jobs only when the machine 
 | Parallel Metal tests | `hwgate run --needs gpu,cpu -- <cmd>` |
 | Anything whose result is a speed | add `--stable`, one run per case or A/B pair |
 
-Not needed for git, reading files, `uv sync`, or single-process non-MLX tests. Always pass `--max-wait` shorter than your own tool timeout:
+Not needed for git, reading files, `uv sync`, or single-process non-MLX tests.
 
 ```bash
-hwgate run --needs gpu --max-wait 300 -- python -m pytest tests/test_x_metal.py -q
-hwgate run --needs cpu --cpus 4 --max-wait 300 -- python -m pytest -n 4 tests/
+hwgate run --needs gpu --agent <your-name> -- python -m pytest tests/test_x_metal.py -q
+hwgate run --needs cpu --cpus 4 --agent <your-name> -- python -m pytest -n 4 tests/
 ```
+
+## Queue everything, then wait
+
+- **Name yourself.** Pass `--agent <name>` on every job, the same name for your whole session or task (or set `HWGATE_AGENT` once). Agents take turns in the queue by it, so your jobs and another agent's interleave instead of one agent waiting behind the other's whole batch.
+- **Queue all your jobs at once.** Start every job you need as its own `hwgate run`, each in its own background command, in one go. Do not start the next only after the previous one finishes: hwgate orders the queue and runs what fits side by side. Waiting to submit only leaves the machine idle between your jobs.
+- **One workload per job.** Never chain several workloads inside one `hwgate run` (`a && b`, a loop over cases, a script running suites in turn). The chain holds its slots for the sum of its parts and nothing can run beside or between them; separate jobs can run in parallel and finish sooner.
+- **Wait for every job you queued.** Each background `hwgate run` ends with the job, so its completion is the signal; read its exit code and output. A job you never wait for can sit in the queue unnoticed.
+- **`--max-wait`:** leave it unset (waits as long as needed) for queued background jobs, or a short one makes them exit 75 while waiting their turn. Only a foreground call needs one shorter than your tool timeout.
 
 ## Admission
 
@@ -36,17 +44,15 @@ hwgate run --needs cpu --cpus 4 --max-wait 300 -- python -m pytest -n 4 tests/
 
 Time Machine backups load disk and CPU, so they can slow a benchmark. `--backup-abort` (any job, off by default) waits to start while a backup runs and exits 76 once one starts mid-run. Add `--rerunnable` when the job is safe to run again from the start: hwgate then waits for the backup to finish and reruns it itself, and exits with the final run's code. The aborted run's partial output stays in stdout ahead of the rerun's, so write results to a file the job truncates on start, or take only the last run's. Each rerun gets a fresh `--timeout` and waits for the backup however long it takes. Backups come about hourly, so use `--rerunnable` only for jobs well under an hour, such as one benchmark case; a longer one can be aborted on every attempt. Without it, discard the partial results and rerun.
 
-Give each case or A/B pair its own run, looping outside `hwgate`, so each starts cool and an abort costs one case. Inside a pair, alternate ABAB in one process.
+Give each case or A/B pair its own run, all queued at once (see above), so each starts cool and an abort costs one case. Inside a pair, alternate ABAB in one process.
 
 ```bash
-for case in base fused; do
-  for attempt in 1 2 3; do  # rerun only throttling aborts
-    rc=0; hwgate run --needs gpu --stable --max-wait 1800 -- python bench.py --case "$case" || rc=$?
-    [ "$rc" -ne 76 ] && break
-  done
-  [ "$rc" -eq 0 ] || exit "$rc"
-done
+# Two separate background commands, started together, not one script: hwgate runs them one at a time, cool.
+hwgate run --needs gpu --stable --agent <your-name> -- python bench.py --case base
+hwgate run --needs gpu --stable --agent <your-name> -- python bench.py --case fused
 ```
+
+A case that exits 76 for throttling is not retried for you: queue it again on its own; the others' results stand.
 
 Optional, outermost call only, never for correctness tests:
 
