@@ -2858,3 +2858,14 @@ def test_a_job_without_mem_is_held_to_a_quarter_of_ram(gate, total, killed):
         assert result.returncode == 82 and "named no --mem, so its limit is 25% of RAM, 0.2 GiB" in result.stderr, result.stderr
     else:
         assert result.returncode == 0 and "OOM" not in result.stderr, result.stderr
+
+
+
+def test_jobs_carry_their_agent_into_status_and_their_children(gate, tmp_path):
+    seen = tmp_path / "seen"
+    gate.background("run", "--needs", "gpu", "--agent", "alpha", "--", "sh", "-c", "echo $HWGATE_AGENT > {}; sleep 20".format(seen))
+    gate.background("run", "--needs", "gpu", "--", "sleep", "20", HWGATE_AGENT="beta")
+    status = wait_for_status(gate, "beta: 1 running")
+    assert "alpha: 1 running, 0 waiting" in status, status
+    assert "agent alpha" in status and "agent beta" in status, status
+    assert seen.read_text().strip() == "alpha"

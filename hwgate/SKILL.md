@@ -57,6 +57,8 @@ The fans need a one-time setup by the user (agents can't sudo): `sudo sh <skill 
 
 ## Priority
 
+`--agent NAME` (or `HWGATE_AGENT` in the environment) names the agent or session that started the job; pass the same name on every job you start. Status groups jobs by it, and jobs it starts inherit it.
+
 `--priority N` (default 0) lets a job go first: while it waits for a slot, jobs with a lower priority that need that slot (and, if it is `--stable`, every lower-priority `--stable` job) do not start, its `--mem` claim is kept free from lower-priority `--mem` jobs, and none raises a barrier against it. At equal priority, a waiting job without `--stable` goes before a `--stable` one that needs the same slot, which would hold that slot alone for its run. Otherwise the job that has waited longest goes first, even when a later one would fit now (a later job without `--stable` still goes before an earlier `--stable` one), and running jobs are never stopped. Set it only when the user asks for a job to go first; everyone else leaves it at 0, or priorities stop meaning anything.
 
 ## Pausing `--stable`

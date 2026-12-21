@@ -191,6 +191,8 @@ STABLE_SPLIT_HINT = float(os.environ.get("HWGATE_STABLE_SPLIT_HINT", "600"))
 # Pins the fans for a --stable run once install-fan-helper.sh has run; empty disables.
 FAN_CMD = os.environ.get("HWGATE_FAN_CMD", "sudo -n /usr/local/libexec/hwgate-fan").split()
 DEFAULT_THROTTLE_BUDGET = 10.0
+# Names the agent a job belongs to when --agent is not given; set for a job's own children too.
+AGENT_ENV = "HWGATE_AGENT"
 # Seconds between Time Machine checks during a --backup-abort run; each one starts tmutil.
 BACKUP_POLL = 5.0
 # What run_once returns for a --rerunnable job a backup aborted.
@@ -2261,7 +2263,7 @@ def run_once(args):
     want = max(0, want - held_cpus)
 
     fds, lease, share, state = acquire(needs, want, held, args.max_wait, args.stable, override,
-                                       queued={"cmd": " ".join(command), "cwd": os.getcwd()},
+                                       queued={"cmd": " ".join(command), "cwd": os.getcwd(), "agent": args.agent},
                                        priority=args.priority, mem=mem, backup=args.backup_abort and override is None)
     if fds is None:
         log("gave up after waiting {}s; nothing was started".format(args.max_wait))
@@ -2272,6 +2274,8 @@ def run_once(args):
     slots = [s for s in fds if s in SLOTS]
 
     env = declared_env(dict(os.environ), args)
+    if args.agent:
+        env[AGENT_ENV] = args.agent  # so jobs it starts in turn carry the same name
     env[HELD_ENV] = ",".join(s for s in SLOTS if s in held or s in fds)
     env[HELD_CPUS_ENV] = str(held_cpus + want)
     deadline = time.time() + args.timeout if args.timeout > 0 else None
@@ -2288,7 +2292,7 @@ def run_once(args):
     # finds its parent by it, and a job allocating now is counted. Without a deadline nothing reaps it.
     write_lease(lease_fd, {"wrapper_pid": os.getpid(), "child_pid": proc.pid, "pgid": proc.pid, "cmd": " ".join(command),
                            "slots": sorted(slots), "shared": sorted(share), "cpus": want, "mem": mem, "within": within,
-                           "stable": args.stable, "started": time.time()})
+                           "stable": args.stable, "agent": args.agent, "started": time.time()})
     # Reaping needs the start time to tell this job from a recycled pid, so the
     # deadline goes in only with it.
     info = {
@@ -2305,6 +2309,7 @@ def run_once(args):
         "within": within,
         "thermal_at_start": THERMAL_NAMES.get(state, state),
         "stable": args.stable,
+        "agent": args.agent,
         "started": time.time(),
         "deadline": deadline,
     }
@@ -2684,6 +2689,14 @@ def render_status(args, paint, columns, sampler=None):
 
     now = time.time()
     waiters = sorted(read_queue(), key=lambda w: (-w.get("priority", 0), bool(w.get("stable")), w.get("since", 0)))
+    agents = sorted({j.get("agent") or "" for j in jobs.values()} | {w.get("agent") or "" for w in waiters})
+    if agents != [""]:
+        print()
+        paint.section("agents")
+        for agent in agents:
+            running = sum(1 for j in jobs.values() if (j.get("agent") or "") == agent)
+            waiting = sum(1 for w in waiters if (w.get("agent") or "") == agent)
+            print("{}{} running, {} waiting".format(paint.label(agent or "(none)"), running, waiting))
     if waiters:
         print()
         paint.section("queue · {} waiting".format(len(waiters)))
@@ -2694,6 +2707,7 @@ def render_status(args, paint, columns, sampler=None):
                                            if len(waiters) > 1 else ""))
         for waiter in waiters:
             bits = [paint("--user-override", "red")] if waiter.get("override") else []
+            bits += [paint("agent " + waiter["agent"], "cyan")] if waiter.get("agent") else []
             bits += [paint("--stable", "bold")] if waiter.get("stable") else []
             bits += [paint("priority {}".format(waiter["priority"]), "bold")] if waiter.get("priority") else []
             bits.append("needs " + "+".join(s for s in SLOTS if s in waiter.get("needs", ())))
@@ -2706,11 +2720,12 @@ def render_status(args, paint, columns, sampler=None):
             print("      " + paint(one_line(waiter.get("reason", ""), None if width is None else width - 2), "yellow"))
             if waiter.get("cmd"):
                 print("      " + shorten_command(waiter["cmd"], waiter.get("cwd"), None if width is None else width - 2))
-    for i, job in enumerate(jobs.values()):
+    for i, job in enumerate(sorted(jobs.values(), key=lambda j: j.get("agent") or "")):
         print()
         if i == 0:
             paint.section("jobs")
-        bits = [paint("--stable", "magenta")] if job.get("stable") else []
+        bits = [paint("agent " + job["agent"], "cyan")] if job.get("agent") else []
+        bits += [paint("--stable", "magenta")] if job.get("stable") else []
         if job["slots"]:
             verb = "shares" if set(job["slots"]) <= set(job.get("shared", ())) else "holds"
             bits.append("{} {}".format(verb, "+".join(s for s in SLOTS if s in job["slots"])))
@@ -2840,6 +2855,8 @@ def main():
     run.add_argument("--cpus", type=positive_int, help="cores this job will use: charges that many to the cpu budget instead of a share of the pool, so honest declarations fit more work on the machine")
     run.add_argument("--mem", type=mem_size, help="memory the job needs at its peak, e.g. 24G or 512M (a bare number is GiB): it starts once that fits in available memory plus a swap allowance of 8 GiB (at most 20%% of RAM, and no more than the app memory compression could free), less what running jobs claimed and have not yet allocated and what --mem jobs waiting ahead of it (by priority, then jobs without --stable, then arrival) claim; exit 81 if it could not fit even after every running hwgate job exits; killed with exit 82 if it uses more than it claimed (a quarter of RAM without --mem) while macOS reports memory pressure. Not checked inside another gated job (claim on the outermost one) or with --user-override")
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds before the job is killed; 0 disables (default %(default)s)")
+    run.add_argument("--agent", default=os.environ.get(AGENT_ENV, ""), metavar="NAME",
+                     help="the agent or session that started this job (default: ${}); status groups jobs by it".format(AGENT_ENV))
     run.add_argument("--priority", type=int, default=0, help="while a waiting job with a higher priority needs a slot this job needs, or both are --stable, this one does not start, and a higher-priority --mem waiter keeps its claim free from this one's --mem; equal priorities keep the usual order (default %(default)s)")
     run.add_argument("--max-wait", type=float, default=0, help="seconds to wait for admission before exiting 75; 0 waits forever")
     run.add_argument("--backup-abort", action="store_true", help="wait to start while a Time Machine backup runs, and abort with 76 once one starts (checked every few seconds); for timings a backup's disk and CPU load would skew")
