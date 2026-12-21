@@ -467,7 +467,7 @@ def test_a_job_waiting_for_the_whole_gpu_slot_holds_sharers_back_too(gate):
         wait_for_barrier(gate, "gpu")
         refused = gate("run", "--needs", "gpu", "--max-wait", "0.2", "--", "true")
         assert refused.returncode == 75
-        assert "is waiting for the whole gpu slot and goes first" in refused.stderr
+        assert "pid {} has waited longer and goes first".format(waiter.pid) in refused.stderr, refused.stderr
     finally:
         waiter.kill()
         waiter.wait()
@@ -641,7 +641,7 @@ def test_status_lists_waiting_jobs_by_arrival_and_tags_whole_slot_takers(gate):
     older = wait_in_line("--max-wait", "30", "--", "echo", "older")
     wait_for_status(gate, "queue: 1 waiting")
     whole = wait_in_line("--stable", "--max-wait", "30", "--", "echo", "whole")
-    status = wait_for_status(gate, "is waiting without --stable and goes first")
+    status = wait_for_status(gate, "pid {} has waited longer and goes first".format(older.pid))
     try:
         lines = status.splitlines()
         first = next(i for i, line in enumerate(lines) if line.startswith("  pid {}:".format(older.pid)))
@@ -650,10 +650,10 @@ def test_status_lists_waiting_jobs_by_arrival_and_tags_whole_slot_takers(gate):
         assert "needs gpu, waiting" in lines[first] and "whole slot" not in lines[first], status
         assert "slot is full" in lines[first + 1] and lines[first + 2].strip() == "echo older", status
         assert "--stable, needs gpu," in lines[second], status
-        assert "by priority, then jobs without --stable, then earliest arrival" in status
+        assert "by priority, then the agent whose last contested start came longest ago, then earliest arrival" in status
         # It gives way to the older waiter, so it holds no barrier against it.
         assert "whole slot" not in lines[second], status
-        assert "pid {} is waiting without --stable and goes first".format(older.pid) in lines[second + 1], status
+        assert "pid {} has waited longer and goes first".format(older.pid) in lines[second + 1], status
     finally:
         for proc in (older, whole):
             proc.kill()
@@ -788,8 +788,7 @@ def test_a_barrier_names_who_is_waiting(gate):
         wait_for_barrier(gate, "cpu")
         refused = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "0.2", "--", "true")
         assert refused.returncode == 75
-        assert "pid {} ".format(waiter.pid) in refused.stderr
-        assert "is waiting for the whole cpu slot and goes first" in refused.stderr
+        assert "pid {} has waited longer and goes first".format(waiter.pid) in refused.stderr, refused.stderr
         assert "pid {} ".format(waiter.pid) in gate("status").stdout
     finally:
         waiter.kill()
@@ -1813,8 +1812,8 @@ def test_a_barrier_follows_the_slot_that_is_actually_blocking(gate):
         stderr=subprocess.DEVNULL)
     try:
         wait_for_barrier(gate, "gpu")
-        # Admitted while the barrier sits on the other slot, and now it is the blocker.
-        gate.background("run", "--needs", "cpu", "--", "sleep", "20")
+        # Admitted while the barrier sits on the other slot (by priority, as later sharers of its own wait behind it).
+        gate.background("run", "--needs", "cpu", "--priority", "1", "--", "sleep", "20")
         sharer.wait(timeout=20)
         wait_for_barrier(gate, "cpu")
         assert lock_is_free(gate.leases.parent / "gpu.barrier"), "the gpu barrier outlived its sharer"
@@ -2077,7 +2076,7 @@ def test_a_lower_priority_barrier_gives_way_to_a_higher_priority_sharer(gate):
 
 
 @pytest.mark.parametrize("priority, deferred", [("0", True), ("1", False)])
-def test_a_stable_job_gives_way_to_a_waiter_without_stable_of_its_priority(gate, priority, deferred):
+def test_a_stable_job_waits_behind_an_earlier_waiter_of_its_priority(gate, priority, deferred):
     for _ in range(SEATS):
         gate.background("run", "--needs", "gpu", "--", "sleep", "20")
     waiter = queued_waiter(gate, "--needs", "gpu", "--max-wait", "25", "--", "true")
@@ -2085,29 +2084,30 @@ def test_a_stable_job_gives_way_to_a_waiter_without_stable_of_its_priority(gate,
         stable = gate("run", "--needs", "gpu", "--stable", "--priority", priority, "--max-wait", "1", "--", "true",
                       HWGATE_COOLDOWN=0)
         assert stable.returncode == 75, stable.stderr
-        said = "pid {} is waiting without --stable and goes first".format(waiter.pid)
+        said = "pid {} has waited longer and goes first".format(waiter.pid)
         assert (said in stable.stderr) is deferred, stable.stderr
     finally:
         waiter.kill()
         waiter.wait()
 
 
-def test_a_stable_waiters_barrier_gives_way_to_a_sharer_of_its_priority(gate):
+def test_a_stable_job_at_the_front_holds_back_later_sharers(gate):
+    """Sharers arriving after it wait, so a stream of them cannot keep it out."""
     gate.background("run", "--needs", "cpu", "--cpus", "1", "--", "sleep", "20")
     stable = subprocess.Popen([sys.executable, str(HWGATE), "run", "--needs", "cpu", "--stable", "--max-wait", "25",
                                "--", "true"], env=gate.environ(HWGATE_COOLDOWN=0),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         wait_for_barrier(gate, "cpu")
-        sharer = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "15", "--", "echo", "ran")
-        assert sharer.returncode == 0 and "ran" in sharer.stdout, sharer.stderr
+        sharer = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "2", "--", "echo", "ran")
+        assert sharer.returncode == 75 and "pid {} has waited longer".format(stable.pid) in sharer.stderr, sharer.stderr
     finally:
         stable.kill()
         stable.wait()
 
 
-@pytest.mark.parametrize("priority, stable_first", [("0", False), ("1", True)])
-def test_status_lists_waiters_without_stable_first_within_a_priority(gate, priority, stable_first):
+@pytest.mark.parametrize("priority, stable_first", [("0", True), ("1", True)])
+def test_status_lists_waiters_by_arrival_within_a_priority(gate, priority, stable_first):
     for _ in range(SEATS):
         gate.background("run", "--needs", "gpu", "--", "sleep", "20")
     stable = queued_waiter(gate, "--needs", "gpu", "--stable", "--priority", priority, "--max-wait", "25", "--",
@@ -2131,7 +2131,7 @@ def test_status_lists_waiters_by_priority(gate):
         status = wait_for_status(gate, "queue: 2 waiting")
         assert status.index("pid {}:".format(second.pid)) < status.index("pid {}:".format(first.pid)), status
         line = next(line for line in status.splitlines() if "pid {}:".format(second.pid) in line)
-        assert "priority 2" in line and "by priority, then jobs without --stable, then earliest arrival" in status, status
+        assert "priority 2" in line and "by priority, then the agent whose last contested start came longest ago" in status, status
     finally:
         for proc in (first, second):
             proc.kill()
@@ -2887,4 +2887,136 @@ def test_history_keeps_only_the_newest_records(monkeypatch, tmp_path):
     for i in range(10):
         hw.record_history({"n": i})
     kept = [json.loads(line)["n"] for line in (tmp_path / "history.jsonl").read_text().splitlines()]
-    assert kept[-1] == 9 and len(kept) <= 4, kept
+    assert kept == [7, 8, 9], kept
+
+
+def test_history_records_a_priority_changed_while_waiting(gate):
+    for _ in range(SEATS):
+        gate.background("run", "--needs", "gpu", "--", "sleep", "3")
+    waiter = queued_waiter(gate, "--needs", "gpu", "--max-wait", "20", "--", "echo", "marked")
+    assert gate("priority", str(waiter.pid), "3").returncode == 0
+    assert waiter.wait(timeout=30) == 0
+    entries = [json.loads(line) for line in (gate.leases.parent / "history.jsonl").read_text().splitlines()]
+    assert next(e for e in entries if e["cmd"] == "echo marked")["priority"] == 3, entries
+
+
+def test_agents_take_turns_whatever_order_their_jobs_arrived_in():
+    hw = load_hwgate()
+    queue = [{"pid": 2, "agent": "a", "since": 2, "needs": ["gpu"]}, {"pid": 3, "agent": "a", "since": 3, "needs": ["cpu"]},
+             {"pid": 4, "agent": "b", "since": 4, "needs": ["gpu"]}, {"pid": 5, "agent": "c", "since": 5, "needs": ["cpu"]}]
+    # a's first job just started and b's before it; c has had no turn. a's own jobs keep their arrival order.
+    served = {"a": 100, "b": 50}
+    assert [w["pid"] for w in hw.queue_order(queue, served)] == [5, 4, 2, 3]
+    assert hw.goes_first(queue[3], queue[0], served).endswith("its agent's turn came longer ago")
+    assert hw.goes_first(queue[0], queue[1], served).endswith("has waited longer and goes first")
+    # Priority still comes first, and jobs without --agent count as one agent.
+    assert hw.goes_first(dict(queue[0], priority=1), queue[3], served).startswith("pid 2 has priority 1")
+    assert hw.goes_first({"pid": 7, "since": 5}, {"pid": 8, "since": 6}, {}).endswith("has waited longer and goes first")
+
+
+def test_a_sharer_passes_an_earlier_stable_waiter_only_while_it_cannot_start(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    for d in ("leases", "queue"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "admit.lock").touch()
+    monkeypatch.setattr(hw, "read_queue", lambda: [{"pid": 10, "stable": True, "needs": ["gpu"], "since": 1}])
+
+    def admit(leases, priority=0):
+        monkeypatch.setattr(hw, "scan_leases", lambda reap=False: leases)
+        got = hw.try_admit({"gpu"}, 0, set(), False, {}, priority=priority, since=100)
+        if got[3] is None:
+            for fd in got[0].values():
+                os.close(fd)
+            os.close(got[1][0])
+        return got[3]
+
+    stable_cpu = {"path": "/x/1-a", "cpus": 4, "slots": ["cpu"], "shared": [], "mem": 0, "stable": True}
+    sharer_cpu = dict(stable_cpu, stable=False, shared=["cpu"])
+    # It could start now: the sharer waits its turn.
+    assert admit([]) == "pid 10 has waited longer and goes first"
+    assert admit([sharer_cpu]) == "pid 10 has waited longer and goes first"
+    # Another --stable job is running, so it cannot: the sharer fills the idle gpu, unless of lower priority.
+    assert admit([stable_cpu]) is None
+    # Its slot is in use, so it waits only for that to empty: more sharers there would starve it.
+    assert admit([dict(sharer_cpu, slots=["gpu"], shared=["gpu"])]) == "pid 10 has waited longer and goes first"
+    assert admit([stable_cpu], priority=-1) == "pid 10 has priority 0 and goes first"
+
+
+def test_only_a_contested_start_uses_up_an_agents_turn(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    for d in ("leases", "queue"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "admit.lock").touch()
+    queue = []
+    monkeypatch.setattr(hw, "read_queue", lambda: queue)
+
+    def start(needs, agent):
+        got = hw.try_admit(set(needs), 0, set(), False, {}, since=100, agent=agent)
+        assert got[3] is None, got[3]
+        for fd in got[0].values():
+            os.close(fd)
+        os.close(got[1][0])
+
+    # Nobody else waits for the cpu, so a's cpu job leaves a's turn alone; its own waiting gpu job does not count.
+    queue[:] = [{"pid": 10, "agent": "a", "needs": ["gpu"], "since": 1}, {"pid": 11, "agent": "b", "needs": ["gpu"], "since": 2}]
+    start(["cpu"], "a")
+    assert hw.read_served() == {}
+    # Nor is taking a slot only a paused --stable job of b's waits for: it could not start anyway.
+    monkeypatch.setattr(hw, "stable_pause", lambda: {"reason": "test"})
+    queue[:] = [{"pid": 14, "agent": "b", "needs": ["cpu"], "stable": True, "since": 300}]
+    start(["cpu"], "a")
+    assert hw.read_served() == {}
+    monkeypatch.setattr(hw, "stable_pause", lambda: None)
+    # Taking a slot only a's own later job waits for is not a turn either.
+    queue[:] = [{"pid": 12, "agent": "a", "needs": ["cpu"], "since": 300}]
+    start(["cpu"], "a")
+    assert hw.read_served() == {}
+    # b waits only for memory, which a's cpu job claims too: that start is a's turn.
+    monkeypatch.setattr(hw, "memory_room", lambda leases: (1 << 50, 0, 0, 1 << 60))
+    queue[:] = [{"pid": 13, "agent": "b", "needs": ["gpu"], "mem": 1 << 30, "since": 200}]
+    got = hw.try_admit({"cpu"}, 0, set(), False, {}, since=100, agent="a", mem=1 << 30)
+    assert got[3] is None, got[3]
+    for fd in got[0].values():
+        os.close(fd)
+    os.close(got[1][0])
+    assert set(hw.read_served()) == {"a"}
+    (tmp_path / "served.json").unlink()
+    # b waits for the gpu that a's next job (which arrived first) takes: that start is a's turn.
+    queue[:] = [{"pid": 11, "agent": "b", "needs": ["gpu"], "since": 200}]
+    start(["gpu"], "a")
+    assert set(hw.read_served()) == {"a"}
+
+
+def test_waiting_stable_jobs_keep_only_their_largest_claim_free(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    for d in ("leases", "queue"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "admit.lock").touch()
+    ahead = [{"pid": 10 + i, "stable": True, "needs": ["cpu"], "mem": gb << 30, "since": i}
+             for i, gb in enumerate((10, 30, 20))]
+    monkeypatch.setattr(hw, "read_queue", lambda: ahead)
+    monkeypatch.setattr(hw, "memory_room", lambda leases: (40 << 30, 0, 0, 1 << 50))
+    # 40 GiB free; --stable claims of 10, 30 and 20 GiB ahead run one at a time, so 30 is kept and 10 is left.
+    fits = hw.try_admit({"gpu"}, 0, set(), False, {}, mem=10 << 30, since=100)
+    assert fits[3] is None, fits[3]
+    for fd in fits[0].values():
+        os.close(fd)
+    os.close(fits[1][0])
+    refused = hw.try_admit({"gpu"}, 0, set(), False, {}, mem=11 << 30, since=100)
+    assert refused[3] and "30.0 GiB claimed by --mem jobs waiting ahead" in refused[3], refused[3]
+
+
+def test_jobs_take_turns_end_to_end(gate, tmp_path):
+    """Agent a queues two --stable jobs, then b one: b's runs between a's."""
+    order = tmp_path / "order"
+    gate.background("run", "--needs", "cpu", "--stable", "--", "sleep", "3", HWGATE_COOLDOWN=0)
+    procs = []
+    for agent, name in (("a", "a1"), ("a", "a2"), ("b", "b1")):
+        procs.append(queued_waiter(gate, "--needs", "cpu", "--stable", "--agent", agent, "--max-wait", "40", "--",
+                                   "sh", "-c", "echo {} >> {}".format(name, order), HWGATE_COOLDOWN=0))
+    for proc in procs:
+        assert proc.wait(timeout=60) == 0
+    assert order.read_text().split() == ["a1", "b1", "a2"], order.read_text()
