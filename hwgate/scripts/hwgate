@@ -2246,7 +2246,7 @@ def inside_another_job(held_from_env):
     return bool(held_from_env)
 
 
-def charge_extra(extra, command):
+def charge_extra(extra, command, agent=""):
     """Add what a nested job declares beyond its parent's reservation to the ledger.
 
     The lease outlives this exec, so it carries this process as its own job and
@@ -2265,6 +2265,7 @@ def charge_extra(extra, command):
             "slots": [],
             "shared": [],
             "cpus": extra,
+            "agent": agent,
             "started": time.time(),
         })
         os.set_inheritable(fd, True)
@@ -2339,6 +2340,8 @@ def run_once(args):
             log("--backup-abort does not apply to a job inside another gated job; put it on the outermost job")
         extra = max(0, want - held_cpus)
         env = declared_env(dict(os.environ), args)
+        if args.agent:
+            env[AGENT_ENV] = args.agent
         if extra:
             # It cannot be refused -- waiting for its own parent could not end --
             # but the ledger must still say what is running, or a job that can
@@ -2346,7 +2349,7 @@ def run_once(args):
             log("nested job asks for {} cores inside a job that reserved {}; running it straight"
                 " through and charging the difference, because waiting for its own parent could"
                 " not end".format(want, held_cpus))
-            charge_extra(extra, command)
+            charge_extra(extra, command, args.agent)
             env[HELD_CPUS_ENV] = str(max(held_cpus, want))
         # Even here the job is handed what it declared: the shortcut skips
         # admission, not the contract that --cpus reaches the command.
@@ -2421,7 +2424,7 @@ def run_once(args):
     fans = start_run_fans() if watch else None
     # What hwgate itself did to end the job; the job's own exit code can collide with hwgate's.
     ended_by = None
-    peak = 0
+    peak = None  # None until the first memory sample
     next_backup_check = time.time() + BACKUP_POLL if args.backup_abort and override is None else None
     try:
         while True:
@@ -2440,7 +2443,8 @@ def run_once(args):
                 if fans:
                     fans.observe(watch.busy, now_state)
                 used = tree_footprint(proc.pid) if limit else 0
-                peak = max(peak, used)
+                if limit:
+                    peak = max(peak or 0, used)
                 if not reason and used > limit and memory_pressure() >= PRESSURE_WARN:
                     # Only once the machine itself is under pressure: overshooting a claim is harmless while
                     # memory is plentiful, but a job taking memory nobody reserved is what can freeze the Mac.
@@ -2985,6 +2989,8 @@ def main():
     nxt = sub.add_parser("next", help="move a waiting job to the front (user only): priority one above every other waiter, so it starts before any that needs a slot it needs")
     nxt.add_argument("pid", type=int, help="the waiting job's pid, as hwgate status lists it")
     args = parser.parse_args()
+    if getattr(args, "agent", None) == "":
+        args.agent = os.environ.get(AGENT_ENV, "")  # an empty --agent "$UNSET" falls back to the environment
     for directory in ("leases", "queue", "priority"):
         os.makedirs(os.path.join(STATE_DIR, directory), exist_ok=True)
     return {"run": cmd_run, "status": cmd_status, "pause-stable": cmd_pause_stable,

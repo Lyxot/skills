@@ -2873,10 +2873,24 @@ def test_jobs_carry_their_agent_into_status_and_their_children(gate, tmp_path):
 
 
 def test_each_job_is_recorded_in_history(gate):
-    assert gate("run", "--needs", "cpu", "--cpus", "1", "--agent", "alpha", "--", "sh", "-c", "sleep 1; exit 3").returncode == 3
+    assert gate("run", "--needs", "cpu", "--cpus", "1", "--agent", "alpha", "--", "sh", "-c", "sleep 2.5; exit 3").returncode == 3
     entry = json.loads((gate.leases.parent / "history.jsonl").read_text().splitlines()[-1])
     assert entry["agent"] == "alpha" and entry["needs"] == ["cpu"] and entry["rc"] == 3, entry
     assert entry["ran"] >= 1 and entry["waited"] >= 0 and entry["ended_by"] is None, entry
+    assert entry["peak"] is not None, entry  # sampled at least once in a 2.5s run
+    nested = gate("run", "--needs", "cpu", "--agent", "outer", "--", sys.executable, str(HWGATE), "run", "--needs", "cpu",
+                  "--agent", "inner", "--", "sh", "-c", "echo $HWGATE_AGENT")
+    assert nested.stdout.strip() == "inner", nested.stderr
+    # Started through a shell and asking for more cores than its parent holds, it is charged a lease of its own,
+    # listed under its own name.
+    status = "true; {} {} run --needs cpu --cpus 2 --agent inner -- {} {} status".format(
+        sys.executable, HWGATE, sys.executable, HWGATE)  # two commands, so the shell stays a separate process
+    extra = gate("run", "--needs", "cpu", "--cpus", "1", "--agent", "outer", "--", "sh", "-c", status)
+    assert "inner: 1 running" in extra.stdout, extra.stdout
+    # An empty --agent, as from an unset variable, falls back to HWGATE_AGENT.
+    assert gate("run", "--needs", "cpu", "--agent", "", "--", "true", HWGATE_AGENT="envname").returncode == 0
+    entry = json.loads((gate.leases.parent / "history.jsonl").read_text().splitlines()[-1])
+    assert entry["agent"] == "envname", entry
 
 
 def test_history_keeps_only_the_newest_records(monkeypatch, tmp_path):
@@ -2922,9 +2936,9 @@ def test_a_sharer_passes_an_earlier_stable_waiter_only_while_it_cannot_start(mon
     (tmp_path / "admit.lock").touch()
     monkeypatch.setattr(hw, "read_queue", lambda: [{"pid": 10, "stable": True, "needs": ["gpu"], "since": 1}])
 
-    def admit(leases, priority=0):
+    def admit(leases, priority=0, needs=("gpu",)):
         monkeypatch.setattr(hw, "scan_leases", lambda reap=False: leases)
-        got = hw.try_admit({"gpu"}, 0, set(), False, {}, priority=priority, since=100)
+        got = hw.try_admit(set(needs), 0, set(), False, {}, priority=priority, since=100)
         if got[3] is None:
             for fd in got[0].values():
                 os.close(fd)
@@ -2940,6 +2954,10 @@ def test_a_sharer_passes_an_earlier_stable_waiter_only_while_it_cannot_start(mon
     assert admit([stable_cpu]) is None
     # Its slot is in use, so it waits only for that to empty: more sharers there would starve it.
     assert admit([dict(sharer_cpu, slots=["gpu"], shared=["gpu"])]) == "pid 10 has waited longer and goes first"
+    # A waiter needing both slots, held up on the gpu, keeps later sharers off the cpu too, so they cannot
+    # hand the blockage back and forth.
+    monkeypatch.setattr(hw, "read_queue", lambda: [{"pid": 10, "stable": True, "needs": ["gpu", "cpu"], "since": 1}])
+    assert admit([dict(sharer_cpu, slots=["gpu"], shared=["gpu"])], needs=("cpu",)) == "pid 10 has waited longer and goes first"
     assert admit([stable_cpu], priority=-1) == "pid 10 has priority 0 and goes first"
 
 

@@ -89,7 +89,7 @@ It kills every job holding a slot this job needs, and for a `--stable` job also 
 
 ## Status and exit codes
 
-Every finished job is recorded in `~/.local/state/hwgate/history.jsonl` (agent, command, wait and run time, peak memory, how it ended), for tuning the queue from real data; past 16 MiB it is cut to the newest 20,000 jobs.
+Every job that ran is recorded when it finishes (a job inside another gated job only if it waited for slots of its own; a job that gave up waiting is not) in `~/.local/state/hwgate/history.jsonl` (agent, command, wait and run time, peak memory, or null when never sampled, how it ended), for tuning the queue from real data; past 16 MiB it is cut to the newest 20,000 jobs.
 
 `hwgate status` shows heat, battery, power (charger and its rating, watts drawn from it, system load, battery charge or drain), each unit's current frequency and how busy it is, budget, memory (available, the swap allowance, and what jobs claim and use), each slot and its jobs, the jobs waiting to start (in the order they would start now among jobs needing the same slot, and among `--stable` jobs: by priority, then the agent whose last contested start came longest ago, then arrival; new sharers hold back for a job waiting for a whole slot, which is marked), how many jobs each agent has running and waiting, and each running job with its pid and command (`--full` for whole commands). `hwgate:` lines on stderr say why a job waits. On a terminal it adds colour, bars and aligned labels; piped or captured output stays plain text. `hwgate status --live` (`-w [SECONDS]`, default 2) redraws it in place until Ctrl-C; it is for the user watching a terminal, not for agents.
 
