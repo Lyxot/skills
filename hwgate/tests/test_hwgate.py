@@ -154,17 +154,12 @@ def gate(tmp_path):
 
 
 def test_an_undeclared_cpu_job_is_charged_its_share_of_the_pool(gate):
-    """Not every core: it is charged a third of them (FAIR_SHARE_JOBS).
-
-    Charging it the whole budget would refuse the next declared job on a slot that
-    still has room; charging it nothing would tell that job the machine is idle.
-    """
+    """Status counts a third of the cores for it (FAIR_SHARE_JOBS): not all of them, and not none."""
     gate.background("run", "--needs", "cpu", "--", "sleep", "20")
     assert "budget: 2/8 cores declared" in gate("status").stdout
 
 
 def test_a_budget_smaller_than_the_seats_still_charges_a_core(gate):
-    """A share that rounds to zero would let any number of undeclared jobs fit the budget."""
     gate.background("run", "--needs", "cpu", "--", "sleep", "20", HWGATE_CPU_BUDGET=2)
     assert "budget: 1/2 cores declared" in gate("status", HWGATE_CPU_BUDGET=2).stdout
 
@@ -177,28 +172,11 @@ def test_the_core_budget_defaults_to_the_performance_cores(gate):
     assert "budget: 0/{} cores declared".format(p_cores) in status, status
 
 
-def test_oversized_cpus_is_rejected_without_waiting(gate):
-    started = time.time()
-    result = gate("run", "--needs", "cpu", "--cpus", "99", "--", "true")
-    assert result.returncode == 2
-    assert "more than the 8 cores" in result.stderr
-    assert time.time() - started < 5
-    # Zero is not a small declaration: read as one, it would quietly become "undeclared".
-    assert gate("run", "--needs", "cpu", "--cpus", "0", "--", "true").returncode == 2
-
-
 def test_declared_cpu_jobs_share_the_slot(gate):
     gate.background("run", "--needs", "cpu", "--cpus", "4", "--", "sleep", "20")
     result = gate("run", "--needs", "cpu", "--cpus", "4", "--max-wait", "3", "--", "echo", "ran")
     assert result.returncode == 0
     assert "ran" in result.stdout
-
-
-def test_cpu_budget_refuses_the_overflow(gate):
-    gate.background("run", "--needs", "cpu", "--cpus", "6", "--", "sleep", "20")
-    result = gate("run", "--needs", "cpu", "--cpus", "4", "--max-wait", "0.2", "--", "true")
-    assert result.returncode == 75
-    assert "cpu budget: 6 of 8 cores declared, this job needs 4 (shared by pid" in result.stderr
 
 
 def test_undeclared_jobs_share_a_slot(gate):
@@ -207,17 +185,6 @@ def test_undeclared_jobs_share_a_slot(gate):
     gate.background("run", "--needs", "cpu", "--", "sleep", "20")
     assert "cpu: 2 of 6 jobs" in gate("status").stdout
     assert "budget: 4/8 cores declared" in gate("status").stdout
-
-
-def test_a_declared_job_fits_beside_undeclared_ones_until_the_budget_is_full(gate):
-    """Seats and cores are separate limits, and the tighter one decides."""
-    gate.background("run", "--needs", "cpu", "--", "sleep", "20")
-    fits = gate("run", "--needs", "cpu", "--cpus", "6", "--max-wait", "0.2", "--", "echo", "ran")
-    assert fits.returncode == 0, fits.stderr
-    gate.background("run", "--needs", "cpu", "--", "sleep", "20")
-    result = gate("run", "--needs", "cpu", "--cpus", "6", "--max-wait", "0.2", "--", "true")
-    assert result.returncode == 75
-    assert "cpu budget: 4 of 8 cores declared, this job needs 6" in result.stderr
 
 
 def test_a_slot_holds_no_more_than_six_jobs(gate):
@@ -261,23 +228,8 @@ def test_a_lease_that_is_not_a_readable_record_counts_as_the_whole_machine(gate,
         status = gate("status")
         assert status.returncode == 0
         assert "budget: 8/8 cores declared" in status.stdout
-        refused = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "0.2", "--", "true")
-        assert refused.returncode == 75
-        assert "cpu budget: 8 of 8 cores declared" in refused.stderr, refused.stderr
-    finally:
-        holder.kill()
-        holder.wait()
-
-
-def test_a_lease_claiming_a_negative_amount_cannot_free_up_budget(gate):
-    gate("status")
-    (gate.leases / "4242-neg.json").write_text(json.dumps({"cpus": -100, "slots": ["cpu"]}))
-    holder = hold_lease(gate.leases / "4242-neg.json", 30)
-    try:
-        gate.background("run", "--needs", "cpu", "--cpus", "8", "--", "sleep", "20")
-        refused = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "0.2", "--", "true")
-        assert refused.returncode == 75
-        assert "cpu budget: 8 of 8 cores declared" in refused.stderr
+        # Declared cores never hold a job back.
+        assert gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "0.2", "--", "true").returncode == 0
     finally:
         holder.kill()
         holder.wait()
@@ -296,10 +248,7 @@ def test_a_live_lease_from_another_job_is_counted_and_left_alone(gate):
     foreign.write_text(json.dumps({"cpus": 2, "started": time.time(), "cmd": "other"}))
     holder = hold_lease(foreign, 30)
     try:
-        assert gate("run", "--needs", "cpu", "--cpus", "6", "--max-wait", "2", "--", "true").returncode == 0
-        refused = gate("run", "--needs", "cpu", "--cpus", "7", "--max-wait", "0.2", "--", "true")
-        assert refused.returncode == 75
-        assert "cpu budget: 2 of 8 cores declared, this job needs 7" in refused.stderr
+        assert "budget: 2/8 cores declared" in gate("status").stdout
         assert json.loads(foreign.read_text())["cpus"] == 2
         # It names no slots, so it is read as holding both: five more jobs fill the slot.
         for _ in range(SEATS - 1):
@@ -550,24 +499,6 @@ def test_a_declared_core_count_claims_the_cpu_slot_too(gate):
         lock.close()
 
 
-def test_admission_never_hands_out_more_than_the_budget(gate):
-    """Two jobs must not both fit into the same free core."""
-    jobs = [subprocess.Popen([sys.executable, str(HWGATE), "run", "--needs", "cpu", "--cpus", "1",
-                              "--max-wait", "10", "--", "sleep", "1"],
-                             env=gate.environ(HWGATE_CPU_BUDGET=3),
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(12)]
-    try:
-        peak = 0
-        while any(job.poll() is None for job in jobs):
-            peak = max(peak, sum(reserved_cores(p) for p in gate.leases.glob("*.json")))
-            assert peak <= 3, "handed out {} cores of a 3-core budget".format(peak)
-        assert peak >= 2, "the run never overlapped, so it proves nothing"
-    finally:
-        for job in jobs:
-            job.kill()
-            job.wait()
-
-
 def test_status_reports_the_budget_and_the_sharers(gate):
     assert "budget: 0/8 cores declared" in gate("status").stdout
     job = gate.background("run", "--needs", "gpu,cpu", "--cpus", "5", "--", "sleep", "20")
@@ -799,17 +730,6 @@ def test_a_core_budget_of_zero_is_refused_rather_than_read_as_one(gate):
     result = gate("run", "--needs", "cpu", "--", "true", HWGATE_CPU_BUDGET=0)
     assert result.returncode == 2
     assert "HWGATE_CPU_BUDGET=" in result.stderr and "at least 1" in result.stderr
-
-
-def test_a_nested_job_cannot_take_more_cores_than_the_budget(gate):
-    """Its parent's reservation is subtracted, but what it declares beyond that is not free."""
-    gate.background("run", "--needs", "cpu", "--cpus", "4", "--", "sleep", "20")
-    result = gate("run", "--needs", "cpu", "--cpus", "4", "--", sys.executable, str(HWGATE),
-                  "run", "--needs", "gpu,cpu", "--cpus", "8", "--max-wait", "0.2",
-                  "--", "echo", "over budget")
-    assert result.returncode == 75
-    assert "cpu budget: 8 of 8 cores declared, this job needs 4" in result.stderr
-    assert "over budget" not in result.stdout
 
 
 @pytest.mark.parametrize("parent", [
@@ -1639,12 +1559,10 @@ def test_a_running_job_does_not_hand_back_fans_another_job_holds(gate, tmp_path)
 
 
 def test_a_nested_job_is_charged_what_it_declares_beyond_its_parent(gate):
-    """It cannot be made to wait for its own parent, but it can be counted."""
     result = gate("run", "--needs", "cpu", "--cpus", "2", "--", sys.executable, str(HWGATE),
                   "run", "--needs", "cpu", "--cpus", "8", "--", sys.executable, str(HWGATE), "status")
     assert result.returncode == 0, result.stderr
     assert "8/8 cores" in result.stdout, result.stdout
-    assert "charging the difference" in result.stderr
     # The extra charge is cores only: one job is still one seat, or two such jobs fill a slot.
     assert "cpu: 1 of 6 jobs" in result.stdout, result.stdout
 
@@ -1679,21 +1597,6 @@ def test_kill_of_a_job_that_execs_a_nested_one_kills_it_once(gate, tmp_path):
     assert result.returncode == 0, result.stderr
     assert holder.wait(timeout=20) == 80
     assert [e["event"] for e in overrides(tmp_path)] == ["killed"]
-
-
-def test_the_charge_for_a_nested_job_holds_the_next_job_back(gate):
-    """The point of counting it: a job that *can* wait is told the truth."""
-    gate.background("run", "--needs", "cpu", "--cpus", "2", "--", sys.executable, str(HWGATE),
-                    "run", "--needs", "cpu", "--cpus", "8", "--", "sleep", "20")
-    # background() returns on the parent's lease; the child's charge is written after it.
-    until = time.time() + 10
-    while sum(map(reserved_cores, gate.leases.glob("*.json"))) < 8:
-        assert time.time() < until, "the nested job's extra charge never reached the ledger"
-        time.sleep(0.05)
-    result = gate("run", "--needs", "gpu", "--cpus", "4", "--max-wait", "0.2", "--", "echo", "ran")
-    assert result.returncode == 75
-    assert "cpu budget: 8 of 8 cores declared" in result.stderr
-    assert "ran" not in result.stdout
 
 
 def test_a_nested_job_whose_extra_cores_fit_still_runs(gate):
@@ -1745,17 +1648,39 @@ def test_stable_is_refused_by_an_inherited_variable_with_no_lease_behind_it(gate
     assert "--stable cannot run inside another gated job" in result.stderr
 
 
-def test_three_undeclared_jobs_fit_the_seats_the_slot_offers(gate):
-    """The share must round down, or the budget refuses a share it offers.
+def test_declared_cores_never_hold_a_job_back(gate):
+    """Every seat fills whatever is declared, more cores than the machine has included; the next job waits for a seat."""
+    for cpus in (["--cpus", "99"], ["--cpus", "8"], [], [], []):
+        gate.background("run", "--needs", "cpu", *cpus, "--", "sleep", "20")
+    last = gate("run", "--needs", "cpu", "--cpus", "99", "--max-wait", "0.2", "--", "sh", "-c", "echo $HWGATE_CPUS")
+    assert last.returncode == 0 and last.stdout.strip() == "99", last.stderr
+    gate.background("run", "--needs", "cpu", "--", "sleep", "20")
+    full = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "0.2", "--", "true")
+    assert full.returncode == 75 and "cpu slot is full: 6 of 6 jobs" in full.stderr, full.stderr
+    # Zero is not a small declaration: read as one, it would quietly become "undeclared".
+    assert gate("run", "--needs", "cpu", "--cpus", "0", "--", "true").returncode == 2
 
-    Eight cores in thirds is two each: three jobs then declare six and fit. At three
-    each they would declare nine, and the third would be refused.
-    """
-    for _ in range(2):
-        gate.background("run", "--needs", "cpu", "--", "sleep", "20")
-    third = gate("run", "--needs", "cpu", "--max-wait", "2", "--", "echo", "ran")
-    assert third.returncode == 0, third.stderr
-    assert "ran" in third.stdout
+
+def test_admission_never_hands_out_more_than_the_seats(gate):
+    """Two jobs must not both take the same free seat."""
+    jobs = [subprocess.Popen([sys.executable, str(HWGATE), "run", "--needs", "cpu", "--max-wait", "20", "--", "sleep", "1"],
+                             env=gate.environ(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(12)]
+    try:
+        peak = 0
+        while any(job.poll() is None for job in jobs):
+            peak = max(peak, sum(1 for p in gate.leases.glob("*.json") if reserved_cores(p)))
+            assert peak <= SEATS, "handed out {} of {} seats".format(peak, SEATS)
+        assert peak >= 2, "the run never overlapped, so it proves nothing"
+    finally:
+        for job in jobs:
+            job.kill()
+            job.wait()
+
+
+def test_a_negative_core_count_in_a_lease_reads_as_none(tmp_path):
+    path = tmp_path / "4242-neg.json"
+    path.write_text(json.dumps({"cpus": -100, "slots": ["cpu"]}))
+    assert load_hwgate().read_lease(str(path))["cpus"] == 0
 
 
 def test_the_cpu_slot_also_stops_at_six_jobs(gate):
@@ -1765,15 +1690,6 @@ def test_the_cpu_slot_also_stops_at_six_jobs(gate):
     result = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "0.2", "--", "true")
     assert result.returncode == 75
     assert "cpu slot is full: 6 of 6 jobs" in result.stderr
-
-
-def test_jobs_naming_no_cores_take_a_third_of_the_budget_each(gate):
-    """Six seats, but a job declaring no --cpus may use every core: only three of those share the cpu slot."""
-    for _ in range(3):
-        gate.background("run", "--needs", "cpu", "--", "sleep", "20", HWGATE_CPU_BUDGET=9)
-    result = gate("run", "--needs", "cpu", "--max-wait", "0.2", "--", "true", HWGATE_CPU_BUDGET=9)
-    assert result.returncode == 75
-    assert "cpu budget: 9 of 9 cores declared, this job needs 3" in result.stderr, result.stderr
 
 
 def test_a_lease_that_cannot_be_read_occupies_a_seat(gate):
@@ -2198,10 +2114,10 @@ def test_pause_is_published_under_the_admission_lock(gate, tmp_path):
 
 
 def test_jobs_start_in_arrival_order_within_a_priority(gate):
-    gate.background("run", "--needs", "cpu", "--cpus", "4", "--", "sleep", "20")
-    earlier = queued_waiter(gate, "--needs", "cpu", "--cpus", "6", "--max-wait", "25", "--", "true")
+    gate.background("run", "--needs", "cpu", "--", "sleep", "20")
+    earlier = queued_waiter(gate, "--needs", "cpu", "--stable", "--max-wait", "25", "--", "true", HWGATE_COOLDOWN=0)
     try:
-        # It would fit the budget, but the earlier waiter goes first.
+        # A seat is free, but the earlier waiter goes first.
         later = gate("run", "--needs", "cpu", "--cpus", "1", "--max-wait", "1", "--", "echo", "ran")
         assert later.returncode == 75, later.stderr
         assert "pid {} has waited longer and goes first".format(earlier.pid) in later.stderr, later.stderr
@@ -2959,6 +2875,16 @@ def test_a_sharer_passes_an_earlier_stable_waiter_only_while_it_cannot_start(mon
     monkeypatch.setattr(hw, "read_queue", lambda: [{"pid": 10, "stable": True, "needs": ["gpu", "cpu"], "since": 1}])
     assert admit([dict(sharer_cpu, slots=["gpu"], shared=["gpu"])], needs=("cpu",)) == "pid 10 has waited longer and goes first"
     assert admit([stable_cpu], priority=-1) == "pid 10 has priority 0 and goes first"
+
+
+def test_an_earlier_sharer_holds_back_a_later_one_on_its_slot(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    for d in ("leases", "queue"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "admit.lock").touch()
+    monkeypatch.setattr(hw, "read_queue", lambda: [{"pid": 10, "needs": ["cpu"], "since": 1}])
+    assert hw.try_admit({"cpu"}, 0, set(), False, {}, since=100)[3] == "pid 10 has waited longer and goes first"
 
 
 def test_only_a_contested_start_uses_up_an_agents_turn(monkeypatch, tmp_path):

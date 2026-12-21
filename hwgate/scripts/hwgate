@@ -6,8 +6,8 @@ Every agent on this machine runs Metal/GPU work and heavy CPU work through
 over the GPU, cores, and heat.
 
 Slot policy, decided by the macOS thermal state when a job asks to start:
-  nominal, fair  up to SLOT_PARALLEL jobs per slot, while their declared cores
-                 fit the budget (--stable still waits for nominal)
+  nominal, fair  up to SLOT_PARALLEL jobs per slot (--stable still waits for
+                 nominal)
   serious+       nothing new starts; after it clears, wait HWGATE_COOLDOWN seconds
 Running jobs are not stopped for heat: finishing costs less than restarting.
 
@@ -62,11 +62,10 @@ sharer has left to run when it could start. A job admitted onto a slot that othe
 ones, because sharing is the one admission outcome that changes how the job runs
 without making it wait, and nothing else in its output would reveal it.
 
---cpus declares a core count. A job that names one is charged it instead of a
-share of the pool, so honest declarations fit more work on the machine; a job
-that names none is charged its share. macOS has no cgroups, so a declaration is
-accounting plus the environment the job is handed, never a cage.
-HWGATE_CPU_BUDGET overrides the total, which defaults to the performance cores.
+--cpus declares a core count: it sizes the job's thread pools (HWGATE_CPUS,
+OMP_NUM_THREADS and the like) and shows in status beside the performance-core
+count (HWGATE_CPU_BUDGET overrides it). Naming one takes a seat in the cpu slot,
+but the count never holds a job back: seats and memory claims limit sharing.
 
 Memory is deliberately not gated. On this machine the binding limit is the GPU's
 wired working set, which cannot be compressed or swapped and is smaller than
@@ -140,7 +139,7 @@ throttling, or a --backup-abort job for a Time Machine backup; 77 when a low bat
 power, refused the job; 78 when a --user-override killed the job; 79 when
 a --min-top-clock-residency run was not certified at the GPU's top clock; 80
 when the user ended the job with `hwgate kill --reason`, which it logs; 2 on
-bad usage or a request larger than the machine's budget.
+bad usage.
 """
 
 import argparse
@@ -217,8 +216,8 @@ ADMIT_WAIT = 10.0
 WAIT_REMINDER = 60.0
 # Jobs share a slot. This is how many may hold one at once; --stable takes the slots it claims alone.
 SLOT_PARALLEL = 6
-# What a job that names no --cpus is charged is a share of the budget among this many jobs: memory
-# claims made sharing safe for more jobs, but a job that declares nothing may use every core.
+# What status shows for a job that names no --cpus: a share of the cores among this many jobs.
+# Declared cores are reported only; they never hold a job back.
 FAIR_SHARE_JOBS = 3
 # Thread-pool knobs a declared core count answers. A value the caller chose is
 # left alone; one an enclosing gated job was given is replaced, since it sizes
@@ -333,16 +332,15 @@ def whole_cores(text):
 
 
 def cpu_budget():
-    """Cores handed out in total; the performance cores, since the others are slower."""
+    """The core count status reports against; the performance cores, since the others are slower."""
     return budget("HWGATE_CPU_BUDGET", whole_cores,
                   lambda: max(1, sysctl("hw.perflevel0.physicalcpu") or os.cpu_count() or 1))
 
 
 def fair_share_cores():
-    """What a job that needs the cpu slot but named no core count is charged.
+    """What status counts for a job that needs the cpu slot but named no core count.
 
-    Rounded down, or the budget would refuse a share it offers; at least one, or a
-    budget below FAIR_SHARE_JOBS would let any number of such jobs fit.
+    Rounded down, and at least one.
     """
     return max(1, cpu_budget() // FAIR_SHARE_JOBS)
 
@@ -1437,7 +1435,7 @@ def try_lock(slot, shared=False):
 
 @contextlib.contextmanager
 def admit_lock(timeout=ADMIT_WAIT):
-    """Serialize admission, so two jobs cannot both claim the same free budget.
+    """Serialize admission, so two jobs cannot both claim the same free seat.
 
     Yields False rather than waiting forever: everything taken while it is held
     is taken without blocking, so a wedged admit lock is a bug, and hiding one
@@ -1912,14 +1910,6 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
                 if set(waiter.get("needs", ())) & need or (stable and waiter.get("stable")):
                     return refuse(first)
             ahead_mem += stable_ahead_mem
-        used_cpus = sum(lease["cpus"] for lease in leases)
-        # A job taking the cpu slot whole is answered by the lock below, never the budget:
-        # only a lock refusal raises its barrier, and without one sharers declaring cores
-        # could keep it out for as long as they kept arriving.
-        takes_cpu_whole = "cpu" in need and "cpu" not in share
-        if want and not takes_cpu_whole and used_cpus + want > cpu_budget():
-            return refuse("cpu budget: {} of {} cores declared, this job needs {}{}".format(
-                used_cpus, cpu_budget(), want, holder_summary("cpu", leases)))
         for slot in sorted(share):
             taken = slot_occupants(slot, leases)
             if taken >= SLOT_PARALLEL:
@@ -2296,11 +2286,8 @@ def run_once(args):
         log("no command given; usage: hwgate run --needs gpu -- <command>")
         return EXIT_USAGE
     needs = set(args.needs) | ({"cpu"} if args.cpus else set())
+    cpu_budget()  # read here so a bad HWGATE_CPU_BUDGET fails at once, and sysctl never runs under the admit lock
     want = args.cpus or (fair_share_cores() if "cpu" in needs else 0)
-    if want > cpu_budget():
-        log("--cpus {} is more than the {} cores this machine hands out (HWGATE_CPU_BUDGET)".format(
-            args.cpus, cpu_budget()))
-        return EXIT_USAGE
 
     held = parse_slots(os.environ[HELD_ENV]) if os.environ.get(HELD_ENV) else set()
     held_cpus = held_amount(HELD_CPUS_ENV)
@@ -2343,12 +2330,7 @@ def run_once(args):
         if args.agent:
             env[AGENT_ENV] = args.agent
         if extra:
-            # It cannot be refused -- waiting for its own parent could not end --
-            # but the ledger must still say what is running, or a job that can
-            # wait is admitted against a figure that is too small.
-            log("nested job asks for {} cores inside a job that reserved {}; running it straight"
-                " through and charging the difference, because waiting for its own parent could"
-                " not end".format(want, held_cpus))
+            # Recorded so status shows the cores in use.
             charge_extra(extra, command, args.agent)
             env[HELD_CPUS_ENV] = str(max(held_cpus, want))
         # Even here the job is handed what it declared: the shortcut skips
@@ -2958,7 +2940,7 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     run = sub.add_parser("run", help="run a command once its slots are free and the machine is cool enough")
     run.add_argument("--needs", type=parse_slots, required=True, help="gpu, cpu, or gpu,cpu")
-    run.add_argument("--cpus", type=positive_int, help="cores this job will use: charges that many to the cpu budget instead of a share of the pool, so honest declarations fit more work on the machine")
+    run.add_argument("--cpus", type=positive_int, help="cores this job will use: exported as HWGATE_CPUS and OMP_NUM_THREADS and shown in status; takes a seat in the cpu slot, but the count itself never holds a job back")
     run.add_argument("--mem", type=mem_size, help="memory the job needs at its peak, e.g. 24G or 512M (a bare number is GiB): it starts once that fits in available memory plus a swap allowance of 8 GiB (at most 20%% of RAM, and no more than the app memory compression could free), less what running jobs claimed and have not yet allocated and what --mem jobs waiting ahead of it (priority, then the agent whose last contested start came longest ago, then arrival) claim; exit 81 if it could not fit even after every running hwgate job exits; killed with exit 82 if it uses more than it claimed (a quarter of RAM without --mem) while macOS reports memory pressure. Not checked inside another gated job (claim on the outermost one) or with --user-override")
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds before the job is killed; 0 disables (default %(default)s)")
     run.add_argument("--agent", default=os.environ.get(AGENT_ENV, ""), metavar="NAME",

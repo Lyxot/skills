@@ -31,8 +31,8 @@ hwgate run --needs cpu --cpus 4 --agent <your-name> -- python -m pytest -n 4 tes
 
 ## Admission
 
-- Up to six jobs share a slot; a job that names no `--cpus` is charged a third of the core budget (rounded down), so about three of those share the cpu slot. A job that joins a busy slot prints the jobs already on it; quote that line next to any duration from a shared run.
-- `--cpus <n>` charges `n` cores of the budget and exports `HWGATE_CPUS` and `OMP_NUM_THREADS`. Pass the same `n` to `pytest -n`, never `auto`. Undeclared cpu jobs are charged a third of the budget.
+- Up to six jobs share a slot. A job that joins a busy slot prints the jobs already on it; quote that line next to any duration from a shared run.
+- `--cpus <n>` exports `HWGATE_CPUS` and `OMP_NUM_THREADS` and shows in status. It takes a seat in the cpu slot, but the count never makes a job wait. Pass the same `n` to `pytest -n`, never `auto`.
 - Heat: at serious or worse, nothing starts until 60s after it clears; `--stable` also waits for nominal. Running jobs are never stopped for heat.
 - Battery: below 35% on battery, exit 77; while charging, new jobs wait for 50%. Plugged in with the battery not charging (a charge limit, or charging paused), nothing waits.
 - `--timeout` (default 7200s) kills the job's process group, as does the job exiting. A gated job calling `hwgate` again reuses its slots.
@@ -105,7 +105,7 @@ Every job that ran is recorded when it finishes (a job inside another gated job 
 | 81 | `--mem` cannot fit even after every running hwgate job exits | claim less, or tell the user what holds the memory |
 | 82 | killed as OOM: it used more than its `--mem` claim (a quarter of RAM without one) while macOS reported memory pressure; the log gives both figures | discard partial results; rerun with a `--mem` covering the peak it reached |
 | 124 | the job hit `--timeout` | it hung, or needs a longer `--timeout` |
-| 2 | bad usage or a request over the budget | fix the request |
+| 2 | bad usage | fix the request |
 
 ## Rules
 
