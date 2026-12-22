@@ -573,19 +573,22 @@ def test_status_lists_waiting_jobs_by_arrival_and_tags_whole_slot_takers(gate):
     older = wait_in_line("--max-wait", "30", "--", "echo", "older")
     wait_for_status(gate, "queue: 1 waiting")
     whole = wait_in_line("--stable", "--max-wait", "30", "--", "echo", "whole")
-    status = wait_for_status(gate, "pid {} has waited longer and goes first".format(older.pid))
+    status = wait_for_status(gate, "queue: 2 waiting, in queue order")
+    until = time.time() + 10
+    while "starting" in status and time.time() < until:  # listed, but not refused yet
+        status = gate("status").stdout
     try:
         lines = status.splitlines()
-        first = next(i for i, line in enumerate(lines) if line.startswith("  pid {}:".format(older.pid)))
-        second = next(i for i, line in enumerate(lines) if line.startswith("  pid {}:".format(whole.pid)))
+        first = next(i for i, line in enumerate(lines) if line.startswith("  #1 pid {}:".format(older.pid)))
+        second = next(i for i, line in enumerate(lines) if line.startswith("  #2 pid {}:".format(whole.pid)))
         assert first < second, status
         assert "needs gpu, waiting" in lines[first] and "whole slot" not in lines[first], status
         assert "slot is full" in lines[first + 1] and lines[first + 2].strip() == "echo older", status
         assert "--stable, needs gpu," in lines[second], status
-        assert "by priority, then agent group, placed where the agent's first job was queued, then earliest arrival" in status
         # It gives way to the older waiter, so it holds no barrier against it.
         assert "whole slot" not in lines[second], status
-        assert "pid {} has waited longer and goes first".format(older.pid) in lines[second + 1], status
+        # What goes first is the number's to say, not a line of its own.
+        assert lines[second + 1].strip() == "echo whole" and "goes first" not in status, status
     finally:
         for proc in (older, whole):
             proc.kill()
@@ -639,7 +642,7 @@ def test_status_shows_a_stable_waiter_held_back_by_heat_needs_only_its_slots_and
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         lines = wait_for_status(gate, "queue: 1 waiting").splitlines()
-        line = next(line for line in lines if line.startswith("  pid {}:".format(waiter.pid)))
+        line = next(line for line in lines if line.startswith("  #1 pid {}:".format(waiter.pid)))
         assert "needs gpu," in line and "gpu+cpu" not in line and "hold back" not in line, lines
     finally:
         waiter.kill()
@@ -1929,7 +1932,7 @@ def queued_waiter(gate, *args, **extra):
     """A hwgate run that waits in the queue, returned once status lists it."""
     proc = subprocess.Popen([sys.executable, str(HWGATE), "run", *args], env=gate.environ(**extra),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    wait_for_status(gate, "  pid {}:".format(proc.pid))
+    wait_for_status(gate, " pid {}:".format(proc.pid))
     return proc
 
 
@@ -2040,6 +2043,18 @@ def test_status_lists_waiters_by_arrival_within_a_priority(gate, priority, stabl
             proc.wait()
 
 
+def test_status_keeps_the_reason_a_whole_slot_waiter_gives(gate, monkeypatch, capsys):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(gate.leases.parent))
+    for name, value in gate.environ().items():
+        monkeypatch.setenv(name, value)
+    gate("status")
+    reason = "pid 7 is waiting for the whole gpu slot and goes first"
+    monkeypatch.setattr(hw, "read_queue", lambda: [{"pid": 9, "since": 1, "needs": ["gpu"], "reason": reason}])
+    hw.cmd_status(types.SimpleNamespace(full=False, live=None))
+    assert reason in capsys.readouterr().out
+
+
 def test_status_lists_waiters_by_priority(gate):
     gate.background("run", "--needs", "gpu", "--stable", "--", "sleep", "20", HWGATE_COOLDOWN=0)
     first = queued_waiter(gate, "--needs", "gpu", "--max-wait", "25", "--", "true")
@@ -2048,7 +2063,7 @@ def test_status_lists_waiters_by_priority(gate):
         status = wait_for_status(gate, "queue: 2 waiting")
         assert status.index("pid {}:".format(second.pid)) < status.index("pid {}:".format(first.pid)), status
         line = next(line for line in status.splitlines() if "pid {}:".format(second.pid) in line)
-        assert "priority 2" in line and "by priority, then agent group" in status, status
+        assert line.startswith("  #1 ") and "priority 2" in line, status
     finally:
         for proc in (first, second):
             proc.kill()
@@ -2474,7 +2489,7 @@ def test_an_earlier_mem_waiter_keeps_its_claim_free_from_later_mem_jobs_on_other
     gate.background("run", "--needs", "cpu", "--cpus", "1", "--mem", "30G", "--", "sleep", "60",
                     HWGATE_FORCE_MEMORY="64,40")
     waiter = subprocess.Popen([sys.executable, str(HWGATE), "run", "--needs", "cpu", "--cpus", "1", "--mem", "20G",
-                               "--max-wait", "30", "--", "true"], env=gate.environ(HWGATE_FORCE_MEMORY="64,40"),
+                               "--max-wait", "30", "--", "true"], env=gate.environ(HWGATE_FORCE_MEMORY="64,40", HWGATE_YIELD_LIMIT=0),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         wait_for_status(gate, "memory: needs 20.0 GiB")
@@ -2989,7 +3004,7 @@ def test_an_agents_jobs_finish_together_end_to_end(gate, tmp_path):
 
 @pytest.mark.parametrize("held, later, starts", [
     ({}, (), True),
-    ({"HWGATE_HEAT_YIELD": 0}, (), False),
+    ({"HWGATE_YIELD_LIMIT": 0}, (), False),
     ({}, ("--stable",), False),
     ({}, ("--priority", "-1"), False),
 ], ids=["sharer", "past-the-limit", "stable", "lower-priority"])
@@ -3040,7 +3055,7 @@ def test_the_cooldown_limit_counts_once_only_heat_is_left_and_binds_the_jobs_beh
     assert hw.yields_to_heat(me, None) == (True, None)
     leases.clear()
     assert hw.yields_to_heat(me, None) == (True, 1000)
-    now[0] += hw.HEAT_YIELD
+    now[0] += hw.YIELD_LIMIT
     assert hw.yields_to_heat(me, 1000) == (False, 1000)
     # Behind another --stable job, whatever slot it needs, it does as that one does.
     first = {"pid": 3, "since": 3, "stable": True, "needs": ["cpu"], "yields": "heat"}
@@ -3068,3 +3083,66 @@ def test_a_waiter_that_yields_keeps_no_memory_from_the_jobs_it_lets_past(monkeyp
     waiter["yields"] = "backup"
     # It has seen the backup end, so the waiter's record is only out of date.
     assert "pid 10 has waited longer" in hw.try_admit({"cpu"}, 0, set(), True, {}, since=100, backup=True)[3]
+
+
+def test_a_sharer_passes_one_kept_out_by_a_slot_it_does_not_need(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    for d in ("leases", "queue"):
+        (tmp_path / d).mkdir()
+    waiter = {"pid": 10, "needs": ["gpu", "cpu"], "since": 1, "mem": 30 << 30}
+    queue = [waiter]
+    monkeypatch.setattr(hw, "read_queue", lambda: queue)
+    monkeypatch.setattr(hw, "memory_room", lambda leases: (40 << 30, 0, 0, 1 << 50))
+
+    def starts(leases, stable=False, priority=0, mem=0):
+        monkeypatch.setattr(hw, "scan_leases", lambda reap=False: leases)
+        fds, lease, _, reason = hw.try_admit({"cpu"}, 0, set(), stable, {}, priority=priority, since=100, mem=mem << 30)
+        for fd in [*fds.values(), lease[0]] if reason is None else ():
+            os.close(fd)
+        return reason is None
+
+    def lease(slot, shared=True):
+        return {"path": "/x/1-a", "cpus": 0, "slots": [slot], "shared": [slot] if shared else [], "mem": 0}
+
+    held, sharer = [lease("gpu", shared=False)], lease("gpu")
+    assert starts(held) and starts([sharer] * hw.SLOT_PARALLEL)
+    # The waiter could start now, or its slot is the one this job needs too.
+    assert not starts([]) and not starts([sharer])
+    assert not starts([lease("cpu", shared=False)])
+    # The last free seat stays the waiter's.
+    assert starts(held + [lease("cpu")] * (hw.SLOT_PARALLEL - 2))
+    assert not starts(held + [lease("cpu")] * (hw.SLOT_PARALLEL - 1))
+    # One seat in all, however many wait for it.
+    queue.append(dict(waiter, pid=11, mem=0))
+    assert starts(held + [lease("cpu")] * (hw.SLOT_PARALLEL - 2))
+    queue.pop()
+    # Its memory claim is still kept free.
+    assert starts(held, mem=10) and not starts(held, mem=11)
+    # Nothing that would take the slot alone, or that the waiter outranks; and only a sharer is passed.
+    assert not starts(held, stable=True) and not starts(held, priority=-1)
+    waiter["stable"] = True
+    assert not starts(held)
+
+
+@pytest.mark.parametrize("limit, starts", [(300, True), (1, False)])
+def test_a_job_waiting_for_memory_lets_smaller_ones_start(gate, limit, starts):
+    memory = {"HWGATE_FORCE_MEMORY": "64,40"}
+    gate.background("run", "--needs", "cpu", "--mem", "30G", "--", "sleep", "30", **memory)
+    waiters = [queued_waiter(gate, "--needs", "gpu", "--mem", "20G", "--max-wait", "30", "--", "true",
+                             HWGATE_YIELD_LIMIT=limit, **memory)]
+    try:
+        wait_for_status(gate, "memory: needs 20.0 GiB")
+        # It cannot pass the first, and must not hold back what the first lets past.
+        waiters.append(queued_waiter(gate, "--needs", "gpu", "--stable", "--max-wait", "30", "--", "true",
+                                     HWGATE_STABLE_COOLDOWN=0, HWGATE_YIELD_LIMIT=limit, **memory))
+        if not starts:
+            time.sleep(5)  # past the limit, and the waiters have said so
+        result = gate("run", "--needs", "gpu", "--mem", "5G", "--max-wait", "4", "--", "true", **memory)
+        assert result.returncode == (0 if starts else 75), result.stderr
+        assert starts or "goes first" in result.stderr, result.stderr
+        assert all(waiter.poll() is None for waiter in waiters)
+    finally:
+        for waiter in waiters:
+            waiter.kill()
+            waiter.wait()

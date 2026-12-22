@@ -61,8 +61,12 @@ while another --stable job runs, since that one cannot start before it ends; thi
 fills seats that would sit idle, at the cost of delaying it by whatever the
 sharer has left to run when it could start. For the same reason jobs without
 --stable may start while an earlier --stable one of their priority waits to cool
-down, for up to HWGATE_HEAT_YIELD seconds once only heat holds it up, and any
-job may pass one that --backup-abort keeps waiting for a backup. A job admitted onto a slot that others already hold is told which
+down, for up to HWGATE_YIELD_LIMIT seconds once only heat holds it up, or while
+one waits for memory that running jobs hold, for as long again; and any job may
+pass one that --backup-abort keeps waiting for a backup. One without --stable
+may also pass sharers kept out by a slot it does not need itself, while it
+leaves them one seat on the others: a seat each would keep the slot idle
+whenever several wait. A job admitted onto a slot that others already hold is told which
 ones, because sharing is the one admission outcome that changes how the job runs
 without making it wait, and nothing else in its output would reveal it.
 
@@ -225,9 +229,9 @@ SLOT_PARALLEL = 6
 FAIR_SHARE_JOBS = 3
 # How long after an agent's group of jobs began (its first was queued) its later jobs still join it.
 GROUP_WINDOW = 1800.0
-# How long the first --stable job in line lets others start while it waits to cool down. Without an end, their
-# heat could keep restarting that cooldown for as long as they kept arriving.
-HEAT_YIELD = float(os.environ.get("HWGATE_HEAT_YIELD", "300"))
+# How long a job lets others start while it waits to cool down (--stable) or for memory. Without an end, their heat
+# or memory could keep it waiting for as long as they kept arriving.
+YIELD_LIMIT = float(os.environ.get("HWGATE_YIELD_LIMIT", "300"))
 # Thread-pool knobs a declared core count answers. A value the caller chose is
 # left alone; one an enclosing gated job was given is replaced, since it sizes
 # the pool to the wrong claim.
@@ -535,6 +539,16 @@ def battery_hold(reading, record=True):
 
 class NeverFits(str):
     """A refusal that no amount of waiting clears."""
+
+
+class ShortOfMemory(str):
+    """A refusal because running jobs hold the memory a --mem claim needs."""
+
+
+class Behind(str):
+    """A refusal because a waiting job goes first; `yields` is that job's."""
+
+    yields = None
 
 
 def gib(n):
@@ -1826,25 +1840,34 @@ def may_pass(waiter, stable, priority, backup):
     if waiter.get("yields") == "backup":
         # Another --backup-abort job only gets this far once the backup has ended, before the waiter has said so.
         return not backup
-    # Every --stable job waits for the same cooldown, so passing one there is only for jobs without it.
-    return waiter.get("yields") == "heat" and not stable and waiter.get("priority", 0) == priority
+    # Every --stable job waits for the same cooldown, and one that passed would hold its slots alone.
+    return waiter.get("yields") in ("heat", "memory") and not stable and waiter.get("priority", 0) == priority
+
+
+def blocked_elsewhere(waiter, need, leases):
+    """Whether a waiting sharer is kept out by a slot this job does not need, with a seat to spare on those both need."""
+    theirs = set(waiter.get("needs", ()))
+    return not waiter.get("stable") and not waiter.get("override") and any(
+        slot_occupants(slot, leases) >= SLOT_PARALLEL
+        or any(slot in lease["slots"] and slot not in lease["shared"] for lease in leases) for slot in theirs - need
+    ) and all(slot_occupants(slot, leases) + 1 < SLOT_PARALLEL for slot in theirs & need)
 
 
 def yields_to_heat(me, cooling_since):
     """(whether this --stable job, held up by heat, lets others start; when only the cooldown was left before it).
 
-    The first --stable job in line does for HEAT_YIELD. Those behind it follow it, or jobs they let past on other
+    The first --stable job in line does for YIELD_LIMIT. Those behind it follow it, or jobs they let past on other
     slots would keep the Mac warm after its limit.
     """
     with admit_lock(timeout=1.0) as locked:
         if not locked or any(lease.get("stable") for lease in scan_leases()):
-            return cooling_since is None or time.time() - cooling_since < HEAT_YIELD, cooling_since
+            return cooling_since is None or time.time() - cooling_since < YIELD_LIMIT, cooling_since
     ahead = [w for w in read_queue() if w.get("stable") and w.get("pid") != me["pid"] and w.get("yields") != "backup"
              and goes_first(w, me)]
     if ahead:
         return min(ahead, key=queue_key).get("yields") == "heat", cooling_since
     cooling_since = cooling_since or time.time()
-    return time.time() - cooling_since < HEAT_YIELD, cooling_since
+    return time.time() - cooling_since < YIELD_LIMIT, cooling_since
 
 
 def goes_first(waiter, me):
@@ -1928,8 +1951,12 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
                 if waiter.get("stable") and not stable and waiter.get("priority", 0) == priority and any(
                         lease.get("stable") for lease in leases):
                     continue
+                if not stable and waiter.get("priority", 0) == priority and blocked_elsewhere(waiter, need, leases):
+                    continue
                 # --stable jobs also queue behind each other, whatever slots they claim: one runs at a time.
                 if set(waiter.get("needs", ())) & need or (stable and waiter.get("stable")):
+                    first = Behind(first)
+                    first.yields = waiter.get("yields")
                     return refuse(first)
             ahead_mem += stable_ahead_mem
         for slot in sorted(share):
@@ -1946,10 +1973,10 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
             if unspent >= UNREADABLE_MEM:
                 return refuse("memory: a running job's lease is being rewritten; its claim is unknown")
             if mem > spare:
-                return refuse("memory: needs {}, {} free for it ({} available + {} swap allowance{}{})".format(
+                return refuse(ShortOfMemory("memory: needs {}, {} free for it ({} available + {} swap allowance{}{})".format(
                     gib(mem), gib(max(0, spare)), gib(available), gib(allowance),
                     " - {} claimed by running jobs and not yet allocated".format(gib(unspent)) if unspent else "",
-                    " - {} claimed by --mem jobs waiting ahead".format(gib(ahead_mem)) if ahead_mem else ""))
+                    " - {} claimed by --mem jobs waiting ahead".format(gib(ahead_mem)) if ahead_mem else "")))
         fds = {}
         if stable:
             fd = try_lock(STABLE_LOCK)
@@ -2055,7 +2082,7 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
     delay = 1.0
     last_key, last_logged = None, 0.0
     barriers, handled = {}, set()
-    yields = cooling_since = None
+    yields = cooling_since = short_since = None
     record = dict(queued or {}, pid=os.getpid(), since=start, reason="starting",
                   needs=sorted(set(requested) - held), stable=stable,
                   override=bool(override), priority=priority, mem=mem, ahead=False, group=start)
@@ -2118,6 +2145,13 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
                     sys.exit(EXIT_NO_MEMORY)
                 if reason is None:
                     return fds, lease_fd, share, state
+                if isinstance(reason, ShortOfMemory):
+                    short_since = short_since or time.time()
+                    if time.time() - short_since < YIELD_LIMIT:
+                        yields = "memory"
+                        reason += "; jobs of its priority without --stable may start meanwhile"
+                elif isinstance(reason, Behind) and reason.yields == "memory":
+                    yields = "memory"  # or this one would hold back the jobs that the one ahead lets past
             # Reasons carry running counters ("held ... for 668s"), which change every poll.
             key = re.sub(r"\b\d+s\b|\d+\.\d GiB", "", reason)
             now = time.time()
@@ -2818,12 +2852,8 @@ def render_status(args, paint, columns, sampler=None):
         print()
         paint.section("queue · {} waiting".format(len(waiters)))
         if not paint.on:
-            print("queue: {} waiting{}".format(len(waiters), ", in the order they would start now among jobs needing the same"
-                                           " slot (and among --stable jobs, which run one at a time): by priority,"
-                                           " then agent group, placed where the agent's first job was queued, then earliest"
-                                           " arrival; jobs without --stable may start beside an earlier --stable"
-                                           " one while another --stable job runs or it cools down, and a job waiting out a backup holds nobody back" if len(waiters) > 1 else ""))
-        for waiter in waiters:
+            print("queue: {} waiting, in queue order".format(len(waiters)))
+        for place, waiter in enumerate(waiters, 1):
             bits = [paint("--user-override", "red")] if waiter.get("override") else []
             bits += [paint("agent " + waiter["agent"], "cyan")] if waiter.get("agent") else []
             bits += [paint("--stable", "bold")] if waiter.get("stable") else []
@@ -2834,8 +2864,10 @@ def render_status(args, paint, columns, sampler=None):
             bits.append("waiting " + duration(now - waiter.get("since", now)))
             if waiter.get("ahead"):
                 bits.append(paint("waiting for a whole slot, so new sharers hold back", "yellow"))
-            print("  {}: {}".format(paint("pid {}".format(waiter.get("pid")), "bold"), ", ".join(bits)))
-            print("      " + paint(one_line(waiter.get("reason", ""), None if width is None else width - 2), "yellow"))
+            print("  #{} {}: {}".format(place, paint("pid {}".format(waiter.get("pid")), "bold"), ", ".join(bits)))
+            # Its number already says who goes first.
+            if not re.match(r"pid \d+ (has|goes first)\b", waiter.get("reason", "")):
+                print("      " + paint(one_line(waiter.get("reason", ""), None if width is None else width - 2), "yellow"))
             if waiter.get("cmd"):
                 print("      " + shorten_command(waiter["cmd"], waiter.get("cwd"), None if width is None else width - 2))
     for i, job in enumerate(sorted(jobs.values(), key=lambda j: j.get("agent") or "")):
