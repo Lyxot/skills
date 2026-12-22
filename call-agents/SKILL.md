@@ -11,7 +11,7 @@ Only these models, at these efforts. Pick by how hard the job is, not by habit.
 
 | Family | Super easy jobs | Daily use | Very hard jobs |
 |---|---|---|---|
-| Claude | `haiku-5.5` xhigh | `opus-5.5` medium / high | `fable-5.2` high |
+| Claude | `haiku-5.5` xhigh | `opus-5.6` medium / high | `fable-5.2` high |
 | Codex | `gpt-6-luna` xhigh | `gpt-6.2-sol` medium / high | `gpt-6.3-astra` high |
 | Cursor | — | `grok-4.7-high` | — |
 | Antigravity | `gemini-helium` high | `gemini-4-neon` medium / high | `gemini-4-carbon` high |
@@ -65,7 +65,7 @@ jq -r '.result' "$log2" > "$out2"
 ### Claude
 
 ```bash
-# set first, from the table: model=claude-haiku-5-5|claude-opus-5-5|claude-fable-5-2 effort=medium|high|xhigh
+# set first, from the table: model=claude-haiku-5-5|claude-opus-5-6|claude-fable-5-2 effort=medium|high|xhigh
 claude -p --model "${model:?pick from the table}" --effort "${effort:?pick from the table}" --output-format json --dangerously-skip-permissions \
     "$prompt" </dev/null > "$log"
 session="$(jq -r '.session_id // empty' "$log")"; jq -r '.result' "$log" > "$out"
