@@ -2853,6 +2853,8 @@ def render_status(args, paint, columns, sampler=None):
         paint.section("queue · {} waiting".format(len(waiters)))
         if not paint.on:
             print("queue: {} waiting, in queue order".format(len(waiters)))
+        if waiters[0].get("reason"):
+            print("  " + paint(one_line("#1 waits: " + waiters[0]["reason"], None if width is None else width + 2), "yellow"))
         for place, waiter in enumerate(waiters, 1):
             bits = [paint("--user-override", "red")] if waiter.get("override") else []
             bits += [paint("agent " + waiter["agent"], "cyan")] if waiter.get("agent") else []
@@ -2865,9 +2867,6 @@ def render_status(args, paint, columns, sampler=None):
             if waiter.get("ahead"):
                 bits.append(paint("waiting for a whole slot, so new sharers hold back", "yellow"))
             print("  #{} {}: {}".format(place, paint("pid {}".format(waiter.get("pid")), "bold"), ", ".join(bits)))
-            # Its number already says who goes first.
-            if not re.match(r"pid \d+ (has|goes first)\b", waiter.get("reason", "")):
-                print("      " + paint(one_line(waiter.get("reason", ""), None if width is None else width - 2), "yellow"))
             if waiter.get("cmd"):
                 print("      " + shorten_command(waiter["cmd"], waiter.get("cwd"), None if width is None else width - 2))
     for i, job in enumerate(sorted(jobs.values(), key=lambda j: j.get("agent") or "")):

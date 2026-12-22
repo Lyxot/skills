@@ -583,11 +583,12 @@ def test_status_lists_waiting_jobs_by_arrival_and_tags_whole_slot_takers(gate):
         second = next(i for i, line in enumerate(lines) if line.startswith("  #2 pid {}:".format(whole.pid)))
         assert first < second, status
         assert "needs gpu, waiting" in lines[first] and "whole slot" not in lines[first], status
-        assert "slot is full" in lines[first + 1] and lines[first + 2].strip() == "echo older", status
+        # Only the first one's reason is shown, above the list.
+        assert lines[first - 1].startswith("  #1 waits: ") and "slot is full" in lines[first - 1], status
+        assert lines[first + 1].strip() == "echo older", status
         assert "--stable, needs gpu," in lines[second], status
         # It gives way to the older waiter, so it holds no barrier against it.
         assert "whole slot" not in lines[second], status
-        # What goes first is the number's to say, not a line of its own.
         assert lines[second + 1].strip() == "echo whole" and "goes first" not in status, status
     finally:
         for proc in (older, whole):
@@ -2041,18 +2042,6 @@ def test_status_lists_waiters_by_arrival_within_a_priority(gate, priority, stabl
         for proc in (stable, plain):
             proc.kill()
             proc.wait()
-
-
-def test_status_keeps_the_reason_a_whole_slot_waiter_gives(gate, monkeypatch, capsys):
-    hw = load_hwgate()
-    monkeypatch.setattr(hw, "STATE_DIR", str(gate.leases.parent))
-    for name, value in gate.environ().items():
-        monkeypatch.setenv(name, value)
-    gate("status")
-    reason = "pid 7 is waiting for the whole gpu slot and goes first"
-    monkeypatch.setattr(hw, "read_queue", lambda: [{"pid": 9, "since": 1, "needs": ["gpu"], "reason": reason}])
-    hw.cmd_status(types.SimpleNamespace(full=False, live=None))
-    assert reason in capsys.readouterr().out
 
 
 def test_status_lists_waiters_by_priority(gate):
