@@ -2985,3 +2985,86 @@ def test_an_agents_jobs_finish_together_end_to_end(gate, tmp_path):
     for proc in procs:
         assert proc.wait(timeout=90) == 0
     assert order.read_text().split() == ["a1", "a2", "b1"], order.read_text()
+
+
+@pytest.mark.parametrize("held, later, starts", [
+    ({}, (), True),
+    ({"HWGATE_HEAT_YIELD": 0}, (), False),
+    ({}, ("--stable",), False),
+    ({}, ("--priority", "-1"), False),
+], ids=["sharer", "past-the-limit", "stable", "lower-priority"])
+def test_a_stable_job_cooling_down_lets_sharers_start(gate, held, later, starts):
+    waiter = queued_waiter(gate, "--needs", "gpu", "--stable", "--max-wait", "30", "--", "true", HWGATE_FORCE_THERMAL=1, **held)
+    try:
+        wait_for_status(gate, "thermal state is fair")
+        result = gate("run", "--needs", "gpu", *later, "--max-wait", "2", "--", "echo", "ran", HWGATE_STABLE_COOLDOWN=0)
+        assert result.returncode == (0 if starts else 75), result.stderr
+        assert starts or "pid {} ".format(waiter.pid) in result.stderr, result.stderr
+    finally:
+        waiter.kill()
+        waiter.wait()
+
+
+def test_a_job_waiting_out_a_backup_holds_nobody_back_until_it_ends(gate, tmp_path):
+    backup = tmp_path / "backup"
+    backup.write_text("1")
+    # The gpu job keeps the waiter from starting once the backup has ended.
+    gate.background("run", "--needs", "gpu", "--", "sleep", "20")
+    waiter = queued_waiter(gate, "--needs", "gpu,cpu", "--stable", "--priority", "1", "--backup-abort", "--max-wait", "30",
+                           "--", "true", HWGATE_FORCE_BACKUP=backup, HWGATE_STABLE_COOLDOWN=0)
+    try:
+        wait_for_status(gate, "a Time Machine backup is running")
+        for kind in ((), ("--stable",)):
+            result = gate("run", "--needs", "cpu", *kind, "--max-wait", "2", "--", "true", HWGATE_STABLE_COOLDOWN=0)
+            assert result.returncode == 0, result.stderr
+        backup.write_text("0")
+        wait_for_status(gate, "gpu slot busy")
+        result = gate("run", "--needs", "cpu", "--max-wait", "1", "--", "true")
+        assert result.returncode == 75 and "pid {} has priority 1".format(waiter.pid) in result.stderr, result.stderr
+    finally:
+        waiter.kill()
+        waiter.wait()
+
+
+def test_the_cooldown_limit_counts_once_only_heat_is_left_and_binds_the_jobs_behind(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    now, queue, leases = [1000], [], [{"stable": True}]
+    monkeypatch.setattr(hw.time, "time", lambda: now[0])
+    monkeypatch.setattr(hw, "read_queue", lambda: queue)
+    monkeypatch.setattr(hw, "scan_leases", lambda reap=False: leases)
+    me = {"pid": 5, "since": 5, "stable": True}
+    queue[:] = [me, {"pid": 6, "since": 6, "stable": True}, {"pid": 1, "since": 1},
+                {"pid": 2, "since": 2, "stable": True, "yields": "backup"}]
+    # While another --stable job runs, the limit has not started.
+    assert hw.yields_to_heat(me, None) == (True, None)
+    leases.clear()
+    assert hw.yields_to_heat(me, None) == (True, 1000)
+    now[0] += hw.HEAT_YIELD
+    assert hw.yields_to_heat(me, 1000) == (False, 1000)
+    # Behind another --stable job, whatever slot it needs, it does as that one does.
+    first = {"pid": 3, "since": 3, "stable": True, "needs": ["cpu"], "yields": "heat"}
+    queue.append(first)
+    assert hw.yields_to_heat(me, None) == (True, None)
+    first["yields"] = None
+    assert hw.yields_to_heat(me, None) == (False, None)
+
+
+def test_a_waiter_that_yields_keeps_no_memory_from_the_jobs_it_lets_past(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    for d in ("leases", "queue"):
+        (tmp_path / d).mkdir()
+    waiter = {"pid": 10, "stable": True, "needs": ["cpu"], "mem": 30 << 30, "since": 1}
+    monkeypatch.setattr(hw, "read_queue", lambda: [waiter])
+    monkeypatch.setattr(hw, "memory_room", lambda leases: (40 << 30, 0, 0, 1 << 50))
+    refused = hw.try_admit({"gpu"}, 0, set(), False, {}, mem=20 << 30, since=100)
+    assert "30.0 GiB claimed by --mem jobs waiting ahead" in refused[3], refused[3]
+    waiter["yields"] = "heat"
+    fds, lease, _, reason = hw.try_admit({"gpu"}, 0, set(), False, {}, mem=20 << 30, since=100)
+    assert reason is None, reason
+    for fd in [*fds.values(), lease[0]]:
+        os.close(fd)
+    waiter["yields"] = "backup"
+    # It has seen the backup end, so the waiter's record is only out of date.
+    assert "pid 10 has waited longer" in hw.try_admit({"cpu"}, 0, set(), True, {}, since=100, backup=True)[3]

@@ -59,7 +59,10 @@ and for jobs naming no agent, the one that has waited longest goes first.
 A job without --stable may start beside an earlier --stable one of its priority
 while another --stable job runs, since that one cannot start before it ends; this
 fills seats that would sit idle, at the cost of delaying it by whatever the
-sharer has left to run when it could start. A job admitted onto a slot that others already hold is told which
+sharer has left to run when it could start. For the same reason jobs without
+--stable may start while an earlier --stable one of their priority waits to cool
+down, for up to HWGATE_HEAT_YIELD seconds once only heat holds it up, and any
+job may pass one that --backup-abort keeps waiting for a backup. A job admitted onto a slot that others already hold is told which
 ones, because sharing is the one admission outcome that changes how the job runs
 without making it wait, and nothing else in its output would reveal it.
 
@@ -222,6 +225,9 @@ SLOT_PARALLEL = 6
 FAIR_SHARE_JOBS = 3
 # How long after an agent's group of jobs began (its first was queued) its later jobs still join it.
 GROUP_WINDOW = 1800.0
+# How long the first --stable job in line lets others start while it waits to cool down. Without an end, their
+# heat could keep restarting that cooldown for as long as they kept arriving.
+HEAT_YIELD = float(os.environ.get("HWGATE_HEAT_YIELD", "300"))
 # Thread-pool knobs a declared core count answers. A value the caller chose is
 # left alone; one an enclosing gated job was given is replaced, since it sizes
 # the pool to the wrong claim.
@@ -1815,6 +1821,32 @@ def queue_order(waiters):
     return sorted(waiters, key=queue_key)
 
 
+def may_pass(waiter, stable, priority, backup):
+    """Whether a job may start ahead of this waiter because the waiter cannot start yet (see its "yields")."""
+    if waiter.get("yields") == "backup":
+        # Another --backup-abort job only gets this far once the backup has ended, before the waiter has said so.
+        return not backup
+    # Every --stable job waits for the same cooldown, so passing one there is only for jobs without it.
+    return waiter.get("yields") == "heat" and not stable and waiter.get("priority", 0) == priority
+
+
+def yields_to_heat(me, cooling_since):
+    """(whether this --stable job, held up by heat, lets others start; when only the cooldown was left before it).
+
+    The first --stable job in line does for HEAT_YIELD. Those behind it follow it, or jobs they let past on other
+    slots would keep the Mac warm after its limit.
+    """
+    with admit_lock(timeout=1.0) as locked:
+        if not locked or any(lease.get("stable") for lease in scan_leases()):
+            return cooling_since is None or time.time() - cooling_since < HEAT_YIELD, cooling_since
+    ahead = [w for w in read_queue() if w.get("stable") and w.get("pid") != me["pid"] and w.get("yields") != "backup"
+             and goes_first(w, me)]
+    if ahead:
+        return min(ahead, key=queue_key).get("yields") == "heat", cooling_since
+    cooling_since = cooling_since or time.time()
+    return time.time() - cooling_since < HEAT_YIELD, cooling_since
+
+
 def goes_first(waiter, me):
     """Why a waiting job starts before this one (`me`, its own queue record), or None if it does not."""
     if queue_key(waiter) >= queue_key(me):
@@ -1828,7 +1860,7 @@ def goes_first(waiter, me):
 
 
 def try_admit(requested, want, held, stable, barriers, override=False, priority=0, since=None, mem=0, agent="",
-              group=None):
+              group=None, backup=False):
     """One attempt. Returns (slot fds, (lease fd, path, enclosing job's group or None), shared slots, refusal).
 
     Every refusal leaves through refuse(), so no path can keep a barrier it is no
@@ -1884,7 +1916,7 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
                         pause and waiter.get("stable") and not waiter.get("override")):
                     continue
                 first = goes_first(waiter, me)
-                if first is None:
+                if first is None or may_pass(waiter, stable, priority, backup):
                     continue
                 if mem and waiter.get("stable"):
                     stable_ahead_mem = max(stable_ahead_mem, waiter.get("mem", 0))
@@ -2023,6 +2055,7 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
     delay = 1.0
     last_key, last_logged = None, 0.0
     barriers, handled = {}, set()
+    yields = cooling_since = None
     record = dict(queued or {}, pid=os.getpid(), since=start, reason="starting",
                   needs=sorted(set(requested) - held), stable=stable,
                   override=bool(override), priority=priority, mem=mem, ahead=False, group=start)
@@ -2054,8 +2087,15 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
                     sys.exit(EXIT_LOW_BATTERY)
                 state, cooldown, warm_cooldown = read_thermal()
                 reason = hold or too_hot_to_start(state, cooldown, warm_cooldown, stable)
-                if reason is None and backup and backup_running():
-                    reason = "a Time Machine backup is running; --backup-abort waits for it to finish"
+                yields = None
+                if not hold and backup and backup_running():
+                    yields = "backup"
+                    reason = "a Time Machine backup is running; --backup-abort waits for it to finish, and lets others start"
+                elif reason and not hold and stable:
+                    passable, cooling_since = yields_to_heat(dict(record, priority=priority), cooling_since)
+                    if passable:
+                        yields = "heat"
+                        reason += "; jobs of its priority without --stable may start meanwhile"
                 if stable and not hold and state > NOMINAL and not stable_pause():
                     pin_fans_while_waiting()
                 elif _waiter_pinned and (state <= NOMINAL or stable_pause()):
@@ -2072,7 +2112,7 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
             else:
                 fds, lease_fd, share, reason = try_admit(
                     requested, want, held, stable, barriers, override=bool(override), priority=priority, since=start,
-                    mem=mem, agent=record.get("agent", ""), group=record["group"])
+                    mem=mem, agent=record.get("agent", ""), group=record["group"], backup=backup)
                 if isinstance(reason, NeverFits):
                     log("refused, nothing was started: " + reason)
                     sys.exit(EXIT_NO_MEMORY)
@@ -2088,8 +2128,9 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
                 log("still waiting after {:.0f}s: {}".format(now - start, reason))
                 last_logged = now
             # Kept current for status even when only the figures in it changed.
-            if (reason, bool(barriers), priority) != (record["reason"], record["ahead"], record["priority"]):
-                record.update(reason=reason, ahead=bool(barriers), priority=priority)
+            if (reason, bool(barriers), priority, yields) != (record["reason"], record["ahead"], record["priority"],
+                                                              record.get("yields")):
+                record.update(reason=reason, ahead=bool(barriers), priority=priority, yields=yields)
                 try:
                     if entry is None:
                         entry = queue_entry(record)
@@ -2781,7 +2822,7 @@ def render_status(args, paint, columns, sampler=None):
                                            " slot (and among --stable jobs, which run one at a time): by priority,"
                                            " then agent group, placed where the agent's first job was queued, then earliest"
                                            " arrival; jobs without --stable may start beside an earlier --stable"
-                                           " one while another --stable job runs" if len(waiters) > 1 else ""))
+                                           " one while another --stable job runs or it cools down, and a job waiting out a backup holds nobody back" if len(waiters) > 1 else ""))
         for waiter in waiters:
             bits = [paint("--user-override", "red")] if waiter.get("override") else []
             bits += [paint("agent " + waiter["agent"], "cyan")] if waiter.get("agent") else []
