@@ -8,6 +8,7 @@ import errno
 import fcntl
 import importlib.machinery
 import importlib.util
+import contextlib
 import json
 import os
 import pathlib
@@ -581,7 +582,7 @@ def test_status_lists_waiting_jobs_by_arrival_and_tags_whole_slot_takers(gate):
         assert "needs gpu, waiting" in lines[first] and "whole slot" not in lines[first], status
         assert "slot is full" in lines[first + 1] and lines[first + 2].strip() == "echo older", status
         assert "--stable, needs gpu," in lines[second], status
-        assert "by priority, then the agent whose last contested start came longest ago, then earliest arrival" in status
+        assert "by priority, then agent group, placed where the agent's first job was queued, then earliest arrival" in status
         # It gives way to the older waiter, so it holds no barrier against it.
         assert "whole slot" not in lines[second], status
         assert "pid {} has waited longer and goes first".format(older.pid) in lines[second + 1], status
@@ -2047,7 +2048,7 @@ def test_status_lists_waiters_by_priority(gate):
         status = wait_for_status(gate, "queue: 2 waiting")
         assert status.index("pid {}:".format(second.pid)) < status.index("pid {}:".format(first.pid)), status
         line = next(line for line in status.splitlines() if "pid {}:".format(second.pid) in line)
-        assert "priority 2" in line and "by priority, then the agent whose last contested start came longest ago" in status, status
+        assert "priority 2" in line and "by priority, then agent group" in status, status
     finally:
         for proc in (first, second):
             proc.kill()
@@ -2830,18 +2831,77 @@ def test_history_records_a_priority_changed_while_waiting(gate):
     assert next(e for e in entries if e["cmd"] == "echo marked")["priority"] == 3, entries
 
 
-def test_agents_take_turns_whatever_order_their_jobs_arrived_in():
+def test_an_agents_jobs_run_as_one_group_placed_at_its_first(monkeypatch):
     hw = load_hwgate()
-    queue = [{"pid": 2, "agent": "a", "since": 2, "needs": ["gpu"]}, {"pid": 3, "agent": "a", "since": 3, "needs": ["cpu"]},
-             {"pid": 4, "agent": "b", "since": 4, "needs": ["gpu"]}, {"pid": 5, "agent": "c", "since": 5, "needs": ["cpu"]}]
-    # a's first job just started and b's before it; c has had no turn. a's own jobs keep their arrival order.
-    served = {"a": 100, "b": 50}
-    assert [w["pid"] for w in hw.queue_order(queue, served)] == [5, 4, 2, 3]
-    assert hw.goes_first(queue[3], queue[0], served).endswith("its agent's turn came longer ago")
-    assert hw.goes_first(queue[0], queue[1], served).endswith("has waited longer and goes first")
-    # Priority still comes first, and jobs without --agent count as one agent.
-    assert hw.goes_first(dict(queue[0], priority=1), queue[3], served).startswith("pid 2 has priority 1")
-    assert hw.goes_first({"pid": 7, "since": 5}, {"pid": 8, "since": 6}, {}).endswith("has waited longer and goes first")
+    queue, leases = [], []
+    monkeypatch.setattr(hw, "read_queue", lambda: queue)
+    monkeypatch.setattr(hw, "scan_leases", lambda reap=False: leases)
+
+    def arrive(pid, agent):
+        queue.append({"pid": pid, "agent": agent, "since": pid, "group": hw.join_group(agent, pid)})
+
+    for pid, agent in enumerate("abaca", 1):
+        arrive(pid, agent)
+    assert [w["pid"] for w in hw.queue_order(queue)] == [1, 3, 5, 2, 4]
+    assert hw.goes_first(queue[4], queue[1]) == \
+        "pid 5 goes first: agent a queued its first job earlier, and its jobs run as a group"
+    assert hw.goes_first(queue[0], queue[2]) == "pid 1 has waited longer and goes first"
+    # The group keeps its place while only a running job is left of it; b's started job leaves b none.
+    leases.append(dict(queue[0], started=6))
+    queue[:] = [w for w in queue if w["pid"] == 4]
+    arrive(7, "a")
+    arrive(8, "b")
+    assert [w["pid"] for w in hw.queue_order(queue)] == [7, 4, 8]
+    # Jobs naming no agent are no group, and priority still comes first.
+    arrive(9, "")
+    arrive(10, "")
+    assert [w["group"] for w in queue[-2:]] == [9, 10]
+    assert hw.goes_first(dict(queue[-1], priority=1), queue[0]) == "pid 10 has priority 1 and goes first"
+
+
+@pytest.mark.parametrize("locked, group", [(True, 40), (False, 50)])
+def test_arrival_is_read_once_the_lock_is_held(monkeypatch, tmp_path, locked, group):
+    """A job of the same agent registered at 40, while this one, started at 30, waited for the lock until 50."""
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    now, records = [30], []
+
+    @contextlib.contextmanager
+    def admit_lock():
+        now[0] = 50
+        yield locked
+
+    class Registered(Exception):
+        pass
+
+    def queue_entry(record):
+        records.append(dict(record))
+        raise Registered
+
+    monkeypatch.setattr(hw.time, "time", lambda: now[0])
+    monkeypatch.setattr(hw, "admit_lock", admit_lock)
+    monkeypatch.setattr(hw, "queue_entry", queue_entry)
+    monkeypatch.setattr(hw, "read_queue", lambda: [{"agent": "a", "since": 40, "group": 40}])
+    # A nested job's extra-core lease names the agent but no group: it is not where one began.
+    monkeypatch.setattr(hw, "scan_leases", lambda reap=False: [{"agent": "a", "started": 35}])
+    with pytest.raises(Registered):
+        hw.acquire({"cpu"}, 0, set(), 0, False, queued={"agent": "a"})
+    assert (records[0]["since"], records[0]["group"]) == (50, group)
+
+
+def test_a_group_stops_taking_jobs_once_its_window_closes(monkeypatch):
+    hw = load_hwgate()
+    queue = [{"pid": 1, "agent": "a", "since": 1000, "group": 1000}]
+    monkeypatch.setattr(hw, "read_queue", lambda: queue)
+    monkeypatch.setattr(hw, "scan_leases", lambda reap=False: [])
+    late = 1000 + hw.GROUP_WINDOW
+    assert hw.join_group("a", late - 1) == 1000
+    assert hw.join_group("a", late) == late
+    # A group is never one that began after the job arrived, or jobs could wait on each other in a circle.
+    assert hw.join_group("a", 999) == 999
+    # The next job joins the group that is still open.
+    queue.append({"pid": 2, "agent": "a", "since": late, "group": late})
+    assert hw.join_group("a", late + 5) == late
 
 
 def test_a_sharer_passes_an_earlier_stable_waiter_only_while_it_cannot_start(monkeypatch, tmp_path):
@@ -2887,52 +2947,6 @@ def test_an_earlier_sharer_holds_back_a_later_one_on_its_slot(monkeypatch, tmp_p
     assert hw.try_admit({"cpu"}, 0, set(), False, {}, since=100)[3] == "pid 10 has waited longer and goes first"
 
 
-def test_only_a_contested_start_uses_up_an_agents_turn(monkeypatch, tmp_path):
-    hw = load_hwgate()
-    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
-    for d in ("leases", "queue"):
-        (tmp_path / d).mkdir()
-    (tmp_path / "admit.lock").touch()
-    queue = []
-    monkeypatch.setattr(hw, "read_queue", lambda: queue)
-
-    def start(needs, agent):
-        got = hw.try_admit(set(needs), 0, set(), False, {}, since=100, agent=agent)
-        assert got[3] is None, got[3]
-        for fd in got[0].values():
-            os.close(fd)
-        os.close(got[1][0])
-
-    # Nobody else waits for the cpu, so a's cpu job leaves a's turn alone; its own waiting gpu job does not count.
-    queue[:] = [{"pid": 10, "agent": "a", "needs": ["gpu"], "since": 1}, {"pid": 11, "agent": "b", "needs": ["gpu"], "since": 2}]
-    start(["cpu"], "a")
-    assert hw.read_served() == {}
-    # Nor is taking a slot only a paused --stable job of b's waits for: it could not start anyway.
-    monkeypatch.setattr(hw, "stable_pause", lambda: {"reason": "test"})
-    queue[:] = [{"pid": 14, "agent": "b", "needs": ["cpu"], "stable": True, "since": 300}]
-    start(["cpu"], "a")
-    assert hw.read_served() == {}
-    monkeypatch.setattr(hw, "stable_pause", lambda: None)
-    # Taking a slot only a's own later job waits for is not a turn either.
-    queue[:] = [{"pid": 12, "agent": "a", "needs": ["cpu"], "since": 300}]
-    start(["cpu"], "a")
-    assert hw.read_served() == {}
-    # b waits only for memory, which a's cpu job claims too: that start is a's turn.
-    monkeypatch.setattr(hw, "memory_room", lambda leases: (1 << 50, 0, 0, 1 << 60))
-    queue[:] = [{"pid": 13, "agent": "b", "needs": ["gpu"], "mem": 1 << 30, "since": 200}]
-    got = hw.try_admit({"cpu"}, 0, set(), False, {}, since=100, agent="a", mem=1 << 30)
-    assert got[3] is None, got[3]
-    for fd in got[0].values():
-        os.close(fd)
-    os.close(got[1][0])
-    assert set(hw.read_served()) == {"a"}
-    (tmp_path / "served.json").unlink()
-    # b waits for the gpu that a's next job (which arrived first) takes: that start is a's turn.
-    queue[:] = [{"pid": 11, "agent": "b", "needs": ["gpu"], "since": 200}]
-    start(["gpu"], "a")
-    assert set(hw.read_served()) == {"a"}
-
-
 def test_waiting_stable_jobs_keep_only_their_largest_claim_free(monkeypatch, tmp_path):
     hw = load_hwgate()
     monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
@@ -2953,14 +2967,21 @@ def test_waiting_stable_jobs_keep_only_their_largest_claim_free(monkeypatch, tmp
     assert refused[3] and "30.0 GiB claimed by --mem jobs waiting ahead" in refused[3], refused[3]
 
 
-def test_jobs_take_turns_end_to_end(gate, tmp_path):
-    """Agent a queues two --stable jobs, then b one: b's runs between a's."""
+def test_an_agents_jobs_finish_together_end_to_end(gate, tmp_path):
+    """a2 is queued after b1, and once a1, the only other job of a's, has already started."""
     order = tmp_path / "order"
-    gate.background("run", "--needs", "cpu", "--stable", "--", "sleep", "3", HWGATE_COOLDOWN=0)
-    procs = []
-    for agent, name in (("a", "a1"), ("a", "a2"), ("b", "b1")):
-        procs.append(queued_waiter(gate, "--needs", "cpu", "--stable", "--agent", agent, "--max-wait", "40", "--",
-                                   "sh", "-c", "echo {} >> {}".format(name, order), HWGATE_COOLDOWN=0))
+
+    def job(agent, name, sleep=0):
+        return ("--needs", "cpu", "--stable", "--agent", agent, "--max-wait", "60", "--", "sh", "-c",
+                "echo {} >> {}; sleep {}".format(name, order, sleep))
+
+    gate.background("run", "--needs", "cpu", "--stable", "--", "sleep", "4", HWGATE_COOLDOWN=0)
+    procs = [queued_waiter(gate, *job("a", "a1", 5), HWGATE_COOLDOWN=0), queued_waiter(gate, *job("b", "b1"), HWGATE_COOLDOWN=0)]
+    until = time.time() + 30
+    while not order.exists():
+        assert time.time() < until, "a1 never started"
+        time.sleep(0.05)
+    procs.append(queued_waiter(gate, *job("a", "a2"), HWGATE_COOLDOWN=0))
     for proc in procs:
-        assert proc.wait(timeout=60) == 0
-    assert order.read_text().split() == ["a1", "b1", "a2"], order.read_text()
+        assert proc.wait(timeout=90) == 0
+    assert order.read_text().split() == ["a1", "a2", "b1"], order.read_text()

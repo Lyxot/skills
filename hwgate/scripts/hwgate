@@ -2,7 +2,7 @@
 """hwgate: machine-wide admission control for heavy GPU and CPU work.
 
 Every agent on this machine runs Metal/GPU work and heavy CPU work through
-`hwgate run`, so jobs from different agents take turns instead of fighting
+`hwgate run`, so jobs from different agents queue up instead of fighting
 over the GPU, cores, and heat.
 
 Slot policy, decided by the macOS thermal state when a job asks to start:
@@ -22,7 +22,7 @@ in available memory (free pages, file cache and purgeable memory) plus a swap an
 (MEM_ALLOWANCE, at most MEM_ALLOWANCE_SHARE of RAM and never more than the app
 memory compression and swap could free; wired GPU memory cannot be), less what running jobs
 claimed but have not yet allocated and what --mem jobs waiting ahead of it
-claim, in queue order (priority, then the agent whose last contested start came longest ago, then arrival; of waiting --stable jobs only the largest claim). A
+claim, in queue order (priority, then agent group, then arrival; of waiting --stable jobs only the largest claim). A
 claim that would not fit even once every running hwgate job had exited is
 refused with exit 81. Jobs without --mem, jobs inside another gated job (whose
 memory counts towards that job's claim) and --user-override are not checked.
@@ -52,9 +52,10 @@ what asks for its slots alone. A
 job waiting for a whole slot raises a barrier, so overlapping sharers cannot
 starve it. --priority N (default 0) orders waiters: a job does not start while
 one with a higher priority waits for a slot it needs, and drops any barrier it
-holds. At equal priority agents take turns: the job whose agent (--agent) last
-took something another agent's job was waiting for (a slot, the --stable turn,
-or memory) longest ago goes first, then the one that has waited longest.
+holds. At equal priority an agent's jobs (--agent) run as one group, placed
+where its first job was queued, so they finish together: later jobs join it
+while any of it waits or runs, for GROUP_WINDOW after it began. Within a group,
+and for jobs naming no agent, the one that has waited longest goes first.
 A job without --stable may start beside an earlier --stable one of its priority
 while another --stable job runs, since that one cannot start before it ends; this
 fills seats that would sit idle, at the cost of delaying it by whatever the
@@ -219,6 +220,8 @@ SLOT_PARALLEL = 6
 # What status shows for a job that names no --cpus: a share of the cores among this many jobs.
 # Declared cores are reported only; they never hold a job back.
 FAIR_SHARE_JOBS = 3
+# How long after an agent's group of jobs began (its first was queued) its later jobs still join it.
+GROUP_WINDOW = 1800.0
 # Thread-pool knobs a declared core count answers. A value the caller chose is
 # left alone; one an enclosing gated job was given is replaced, since it sizes
 # the pool to the wrong claim.
@@ -1466,7 +1469,7 @@ def admit_lock(timeout=ADMIT_WAIT):
             log(message)
 
 
-def new_lease(cpus, slots, shared, mem=0):
+def new_lease(cpus, slots, shared, mem=0, agent="", group=None):
     """Create this job's reservation, locked, and return (fd, path).
 
     The name is unique rather than the wrapper's pid: a pid names a job only
@@ -1480,7 +1483,7 @@ def new_lease(cpus, slots, shared, mem=0):
     # once the job starts: the admit lock is released in between, and a seat this
     # lease does not yet claim would be handed to someone else.
     write_lease(fd, {"cpus": cpus, "slots": sorted(slots), "shared": sorted(shared), "mem": mem,
-                     "started": time.time()})
+                     "agent": agent, "group": group, "started": time.time()})
     return fd, path
 
 
@@ -1790,54 +1793,42 @@ def kill_jobs(victims, marker, who, record):
         kill_group(lease["pgid"], signal.SIGKILL)
 
 
-def read_served():
-    """{agent: when a job of it last started}; agents take turns by it."""
-    try:
-        with open(os.path.join(STATE_DIR, "served.json")) as f:
-            served = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return {a: t for a, t in served.items() if isinstance(t, (int, float))} if isinstance(served, dict) else {}
+def join_group(agent, since):
+    """The group a job queued at `since` belongs to, named by when its first job was queued: the earliest one this
+    agent still has a job waiting or running in, unless that began over GROUP_WINDOW ago; else one of its own.
+
+    The window keeps an agent that never stops queueing from holding everyone else back for good.
+    """
+    live = [j for j in read_queue() + scan_leases() if j.get("agent") == agent] if agent else []
+    # A lease without a group is a nested job's extra cores, or an older hwgate's: not where any group began.
+    groups = [j.get("group") or j.get("since") for j in live]
+    return min((g for g in groups if g and 0 <= since - g < GROUP_WINDOW), default=since)
 
 
-def mark_served(agent):
-    """Called under the admission lock as a job starts; entries a day old are dropped."""
-    now = time.time()
-    served = {a: t for a, t in read_served().items() if now - t < 86400}
-    served[agent or ""] = now
-    staged = os.path.join(STATE_DIR, "served.json.{}.tmp".format(os.getpid()))
-    try:
-        with open(staged, "w") as f:
-            json.dump(served, f)
-        os.replace(staged, os.path.join(STATE_DIR, "served.json"))
-    except OSError as e:
-        log("cannot record the agent's turn ({}); agents may not alternate".format(e))
+def queue_key(waiter):
+    """The order waiting jobs start in: by priority, then by group, so an agent's jobs finish together, then arrival."""
+    since = waiter.get("since", 0)
+    return (-waiter.get("priority", 0), waiter.get("group") or since, since, waiter.get("pid", 0))
 
 
-def queue_key(waiter, served):
-    """The order waiting jobs start in: by priority, then the agent whose last contested start came longest ago, so
-    agents take turns, then arrival. One key per job, so the order is total. Jobs without --agent are one agent."""
-    return (-waiter.get("priority", 0), served.get(waiter.get("agent") or "", 0), waiter.get("since", 0),
-            waiter.get("pid", 0))
+def queue_order(waiters):
+    return sorted(waiters, key=queue_key)
 
 
-def queue_order(waiters, served):
-    return sorted(waiters, key=lambda w: queue_key(w, served))
-
-
-def goes_first(waiter, me, served):
+def goes_first(waiter, me):
     """Why a waiting job starts before this one (`me`, its own queue record), or None if it does not."""
-    theirs, mine = queue_key(waiter, served), queue_key(me, served)
-    if theirs >= mine:
+    if queue_key(waiter) >= queue_key(me):
         return None
     if waiter.get("priority", 0) != me.get("priority", 0):
         return "pid {} has priority {} and goes first".format(waiter.get("pid"), waiter.get("priority", 0))
-    if theirs[1] != mine[1]:
-        return "pid {} goes first: its agent's turn came longer ago".format(waiter.get("pid"))
+    if waiter.get("since", 0) > me.get("since", 0):
+        return "pid {} goes first: agent {} queued its first job earlier, and its jobs run as a group".format(
+            waiter.get("pid"), waiter.get("agent"))
     return "pid {} has waited longer and goes first".format(waiter.get("pid"))
 
 
-def try_admit(requested, want, held, stable, barriers, override=False, priority=0, since=None, mem=0, agent=""):
+def try_admit(requested, want, held, stable, barriers, override=False, priority=0, since=None, mem=0, agent="",
+              group=None):
     """One attempt. Returns (slot fds, (lease fd, path, enclosing job's group or None), shared slots, refusal).
 
     Every refusal leaves through refuse(), so no path can keep a barrier it is no
@@ -1884,8 +1875,7 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
         # A lease is named after its wrapper's pid; a job admitted a moment ago may still be listed as waiting.
         admitted = {os.path.basename(lease["path"]).split("-")[0] for lease in leases}
         if not override and not nested:
-            served = read_served()
-            me = {"pid": os.getpid(), "priority": priority, "agent": agent,
+            me = {"pid": os.getpid(), "priority": priority, "group": group,
                   "since": time.time() if since is None else since}
             for waiter in read_queue():
                 # Checked before any barrier is raised, so a refusal here drops this job's barriers.
@@ -1893,7 +1883,7 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
                 if waiter.get("pid") == os.getpid() or str(waiter.get("pid")) in admitted or (
                         pause and waiter.get("stable") and not waiter.get("override")):
                     continue
-                first = goes_first(waiter, me, served)
+                first = goes_first(waiter, me)
                 if first is None:
                     continue
                 if mem and waiter.get("stable"):
@@ -1952,14 +1942,7 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
         notice = sharing_notice(share, want, leases)
         if notice:
             log(notice)
-        lease_fd, lease = new_lease(want, [s for s in fds if s in SLOTS], share, mem)
-        # A start is the agent's turn only if it takes what another agent's job is waiting for (a slot, the --stable
-        # turn, or memory); an uncontested start does not push that agent's waiting jobs back.
-        if not nested and any((w.get("agent") or "") != (agent or "") and str(w.get("pid")) not in admitted and not (
-                pause and w.get("stable") and not w.get("override")) and (
-                set(w.get("needs", ())) & need or (stable and w.get("stable")) or (mem and w.get("mem")))
-                for w in read_queue()):
-            mark_served(agent)
+        lease_fd, lease = new_lease(want, [s for s in fds if s in SLOTS], share, mem, agent, group)
         # The group a nested job runs within: its memory counts towards that job's claim.
         return fds, (lease_fd, lease, os.getpgrp() if nested else None), share, None
 
@@ -2042,13 +2025,18 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
     barriers, handled = {}, set()
     record = dict(queued or {}, pid=os.getpid(), since=start, reason="starting",
                   needs=sorted(set(requested) - held), stable=stable,
-                  override=bool(override), priority=priority, mem=mem, ahead=False)
+                  override=bool(override), priority=priority, mem=mem, ahead=False, group=start)
     # One left by an earlier waiter this pid named, killed before it could remove it.
     with contextlib.suppress(OSError):
         os.remove(priority_path(os.getpid()))
     # Listed before the first attempt, so a later job that asks while this one is between attempts sees it.
     try:
-        entry = queue_entry(record)
+        # Arrival is read under the lock, so jobs an agent queues at the same moment find each other's group and no
+        # group is named after a later arrival than its members'.
+        with admit_lock() as locked:
+            start = time.time()
+            record.update(since=start, group=join_group(record.get("agent"), start) if locked else start)
+            entry = queue_entry(record)
     except OSError as e:
         entry = None
         log("cannot list this job in the queue ({}); it still waits its turn".format(e))
@@ -2084,7 +2072,7 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
             else:
                 fds, lease_fd, share, reason = try_admit(
                     requested, want, held, stable, barriers, override=bool(override), priority=priority, since=start,
-                    mem=mem, agent=(queued or {}).get("agent", ""))
+                    mem=mem, agent=record.get("agent", ""), group=record["group"])
                 if isinstance(reason, NeverFits):
                     log("refused, nothing was started: " + reason)
                     sys.exit(EXIT_NO_MEMORY)
@@ -2117,6 +2105,7 @@ def acquire(requested, want, held, max_wait, stable, override=None, queued=None,
     finally:
         if queued is not None:
             queued["priority"] = priority  # what it waited with, after any hwgate priority or next
+            queued["group"] = record["group"]
         for fd in barriers.values():
             os.close(fd)
         with contextlib.suppress(OSError):
@@ -2369,7 +2358,7 @@ def run_once(args):
     # finds its parent by it, and a job allocating now is counted. Without a deadline nothing reaps it.
     write_lease(lease_fd, {"wrapper_pid": os.getpid(), "child_pid": proc.pid, "pgid": proc.pid, "cmd": " ".join(command),
                            "slots": sorted(slots), "shared": sorted(share), "cpus": want, "mem": mem, "within": within,
-                           "stable": args.stable, "agent": args.agent, "started": time.time()})
+                           "stable": args.stable, "agent": args.agent, "group": queued["group"], "started": time.time()})
     # Reaping needs the start time to tell this job from a recycled pid, so the
     # deadline goes in only with it.
     info = {
@@ -2387,6 +2376,7 @@ def run_once(args):
         "thermal_at_start": THERMAL_NAMES.get(state, state),
         "stable": args.stable,
         "agent": args.agent,
+        "group": queued["group"],
         "started": time.time(),
         "deadline": deadline,
     }
@@ -2493,8 +2483,8 @@ def run_once(args):
         held = time.time() - info["started"]
         if args.stable and held > STABLE_SPLIT_HINT:
             log("--stable: this run held the machine for {:.0f} min. If it timed several cases, give each case or A/B"
-                " pair its own --stable run: each then starts at nominal heat, a throttle abort costs one case, and other agents"
-                " get the machine in between.".format(held / 60))
+                " pair its own --stable run: each then starts at nominal heat, a throttle abort costs one case, and jobs"
+                " of higher priority can start in between.".format(held / 60))
     finally:
         # Anything the job left behind in its group dies with it.
         kill_group(proc.pid, signal.SIGKILL)
@@ -2774,8 +2764,7 @@ def render_status(args, paint, columns, sampler=None):
             jobs.setdefault(lease.get("child_pid") or lease["path"], lease)
 
     now = time.time()
-    served = read_served()
-    waiters = queue_order(read_queue(), served)
+    waiters = queue_order(read_queue())
     agents = sorted({j.get("agent") or "" for j in jobs.values()} | {w.get("agent") or "" for w in waiters})
     if agents != [""]:
         print()
@@ -2790,7 +2779,7 @@ def render_status(args, paint, columns, sampler=None):
         if not paint.on:
             print("queue: {} waiting{}".format(len(waiters), ", in the order they would start now among jobs needing the same"
                                            " slot (and among --stable jobs, which run one at a time): by priority,"
-                                           " then the agent whose last contested start came longest ago, then earliest"
+                                           " then agent group, placed where the agent's first job was queued, then earliest"
                                            " arrival; jobs without --stable may start beside an earlier --stable"
                                            " one while another --stable job runs" if len(waiters) > 1 else ""))
         for waiter in waiters:
@@ -2941,7 +2930,7 @@ def main():
     run = sub.add_parser("run", help="run a command once its slots are free and the machine is cool enough")
     run.add_argument("--needs", type=parse_slots, required=True, help="gpu, cpu, or gpu,cpu")
     run.add_argument("--cpus", type=positive_int, help="cores this job will use: exported as HWGATE_CPUS and OMP_NUM_THREADS and shown in status; takes a seat in the cpu slot, but the count itself never holds a job back")
-    run.add_argument("--mem", type=mem_size, help="memory the job needs at its peak, e.g. 24G or 512M (a bare number is GiB): it starts once that fits in available memory plus a swap allowance of 8 GiB (at most 20%% of RAM, and no more than the app memory compression could free), less what running jobs claimed and have not yet allocated and what --mem jobs waiting ahead of it (priority, then the agent whose last contested start came longest ago, then arrival) claim; exit 81 if it could not fit even after every running hwgate job exits; killed with exit 82 if it uses more than it claimed (a quarter of RAM without --mem) while macOS reports memory pressure. Not checked inside another gated job (claim on the outermost one) or with --user-override")
+    run.add_argument("--mem", type=mem_size, help="memory the job needs at its peak, e.g. 24G or 512M (a bare number is GiB): it starts once that fits in available memory plus a swap allowance of 8 GiB (at most 20%% of RAM, and no more than the app memory compression could free), less what running jobs claimed and have not yet allocated and what --mem jobs waiting ahead of it (priority, then agent group, then arrival) claim; exit 81 if it could not fit even after every running hwgate job exits; killed with exit 82 if it uses more than it claimed (a quarter of RAM without --mem) while macOS reports memory pressure. Not checked inside another gated job (claim on the outermost one) or with --user-override")
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds before the job is killed; 0 disables (default %(default)s)")
     run.add_argument("--agent", default=os.environ.get(AGENT_ENV, ""), metavar="NAME",
                      help="the agent or session that started this job (default: ${}); status groups jobs by it".format(AGENT_ENV))
