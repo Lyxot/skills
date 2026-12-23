@@ -55,7 +55,8 @@ def call(method, path, body=None, /, **query):
     url = f"{API}/{path.lstrip('/')}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
     request = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode())
     request.add_header("Authorization", "Basic " + base64.b64encode(f"{key()}:".encode()).decode())
-    request.add_header("Content-Type", "application/json")
+    if body is not None:  # the API rejects a JSON content type without a body
+        request.add_header("Content-Type", "application/json")
     request.add_header("User-Agent", "grokcloud")
     with urllib.request.urlopen(request, timeout=60) as response:
         text = response.read()
@@ -134,6 +135,19 @@ def cmd_env_builds(args):
         note = " draft" if build["draft"] else ""
         failure = build.get("failure") or {}
         print(build["id"], build["status"], build["trigger"], build["createdAt"], failure.get("type", "") + note)
+
+
+def cmd_env_wait(args):
+    path = f"environments/{env_id(args.env)}/builds"
+    while True:
+        build = next(iter(call("GET", path, limit=1)["items"]), None)
+        if not build:
+            sys.exit(f"{args.env} has no Builds yet")
+        if build["status"] != "IN_PROGRESS":
+            break
+        time.sleep(30)
+    print(build["id"], build["status"])
+    sys.exit(build["status"] not in ("SUCCEEDED", "SKIPPED"))
 
 
 def cmd_env_log(args):
@@ -263,6 +277,7 @@ def parser():
     add(env, "apply", cmd_env_apply, "create or update the environments a JSON file defines", "file")
     add(env, "build", cmd_env_build, "start a Build that agents will start from", "env")
     add(env, "builds", cmd_env_builds, "show the last 10 Builds", "env")
+    add(env, "wait", cmd_env_wait, "block until the newest Build ends; exit 0 if it succeeded", "env")
     add(env, "log", cmd_env_log, "print a Build's log so far (default: the newest)", "env").add_argument(
         "build", nargs="?"
     )

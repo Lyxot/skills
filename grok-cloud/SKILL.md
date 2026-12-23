@@ -72,6 +72,7 @@ Definitions live in a JSON file such as [unsloth/environments.json](unsloth/envi
 ```bash
 $G env apply unsloth/environments.json   # create what is missing, update what differs
 $G env build NAME                        # after changing the setup script
+$G env wait NAME                         # block until the newest Build ends (run in the background)
 $G env builds NAME                       # status of the last Builds
 $G env log NAME [BUILD]                  # why one failed
 ```
