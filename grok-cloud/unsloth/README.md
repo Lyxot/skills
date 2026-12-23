@@ -58,12 +58,16 @@ Measured 2026-12-23. It is whatever the platform hands out, so have the agent re
 
 | | Ubuntu | macOS | Windows |
 |---|---|---|---|
-| CPU | 4 Xeon cores | 6 cores, chip varies: M4 Pro once, M6 once (virtual) | 4 Xeon cores |
+| CPU | 4 Xeon cores | 6 cores, chip varies: M4 Pro twice, M6 once (virtual) | 4 Xeon cores |
 | RAM | 15 GB | 10 GB | 16 GB |
 | Free disk | ~236 GB | ~32 GB after setup | ~235 GB |
 | System | Ubuntu 24.04 | macOS 26.6, Xcode 27.2 and 26.6 | Windows Server 2022, not elevated |
 | GPU | none | virtual Metal, MLX working set ~7 GB | none |
 | Setup, first / rerun | 2.5 / 1 min | 4 / 1 min | 11 / 3 min |
+| Whole Build | ~6 min | ~7 min | ~17 min |
+| Same small pytest file on a fresh machine | 8 s | 92 s | 15 s |
+
+macOS is slow at first: the agent's first turn took 3 minutes, and the first imports are slow too. Allow long timeouts there.
 
 ## What works, and what does not
 

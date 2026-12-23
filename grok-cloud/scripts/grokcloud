@@ -239,9 +239,15 @@ def cmd_artifacts(args):
             sys.exit(f"refusing to write outside {out}: {item['path']}")
         target.parent.mkdir(parents=True, exist_ok=True)
         # A presigned link: it must not get the Authorization header.
-        link = call("GET", f"agents/{args.agent}/artifacts/download", path=item["path"])["url"]
-        with urllib.request.urlopen(link, timeout=300) as response:
-            target.write_bytes(response.read())
+        for left in (2, 1, 0):  # a download can stall
+            link = call("GET", f"agents/{args.agent}/artifacts/download", path=item["path"])["url"]
+            try:
+                with urllib.request.urlopen(link, timeout=30) as response:
+                    target.write_bytes(response.read())
+                break
+            except TimeoutError:
+                if not left:
+                    sys.exit(f"download timed out: {item['path']}")
     print("saved under", out)
 
 
