@@ -25,7 +25,7 @@ For Unsloth work read [unsloth/README.md](unsloth/README.md) too: its environmen
 
 `scripts/grokcloud` (Python 3.9+, no dependencies) wraps the [Cloud Agents API](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints).
 
-**The key is the user's to create and enter.** They create one at https://grok.com/dashboard/api-keys and run `grokcloud login` in their own terminal, which stores it in the macOS Keychain. Elsewhere, including over SSH where the Keychain is locked, set `CURSOR_API_KEY`. Never ask for the key in chat, print it, or put it on a command line. If a command says there is no key, ask the user to log in.
+**The key is the user's to create and enter.** They create one at https://grok.com/dashboard/api-keys and run `grokcloud login` in their own terminal, which stores it in the macOS Keychain. Over SSH the Keychain is locked: run `security unlock-keychain` first. On other systems set `CURSOR_API_KEY`. Never ask for the key in chat, print it, or put it on a command line. If a command says there is no key, ask the user to log in.
 
 ```bash
 G=~/.agents/skills/grok-cloud/scripts/grokcloud

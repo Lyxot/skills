@@ -20,6 +20,9 @@ import urllib.request
 
 API = "https://api.cursor.com/v1"
 KEYCHAIN = "grokcloud-api-key"
+# errSecInteractionNotAllowed as an exit code: what `security` returns over SSH.
+LOCKED = 36
+LOCKED_HINT = "the Keychain is locked in this session (usual over SSH): run `security unlock-keychain`, then try again"
 DONE = ("FINISHED", "ERROR", "CANCELLED", "EXPIRED")
 
 PREAMBLE = """\
@@ -42,6 +45,8 @@ def key():
         )
         if found.returncode == 0:
             return found.stdout.strip()
+        if found.returncode == LOCKED:
+            sys.exit(f"{LOCKED_HINT}; or set CURSOR_API_KEY")
     sys.exit("no API key: the user must run `grokcloud login`, or set CURSOR_API_KEY")
 
 
@@ -84,9 +89,11 @@ def cmd_login(args):
         sys.exit("login uses the macOS Keychain; set CURSOR_API_KEY on this system")
     print("Create a key at https://grok.com/dashboard/api-keys, then paste it below (it is not shown).")
     # A trailing -w makes `security` ask for the key itself, so it is never an argument.
-    subprocess.run(
-        ["security", "add-generic-password", "-U", "-s", KEYCHAIN, "-a", getpass.getuser(), "-w"], check=True
+    saved = subprocess.run(
+        ["security", "add-generic-password", "-U", "-s", KEYCHAIN, "-a", getpass.getuser(), "-w"], check=False
     )
+    if saved.returncode:
+        sys.exit(LOCKED_HINT if saved.returncode == LOCKED else f"not saved: `security` exited {saved.returncode}")
     os.environ.pop("CURSOR_API_KEY", None)
     print("saved; the API accepts it as key", repr(call("GET", "me").get("apiKeyName")))
 
