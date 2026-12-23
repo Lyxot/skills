@@ -1,6 +1,6 @@
 ---
 name: grok-cloud
-description: Use Grok Build (formerly Cursor) cloud machines - Ubuntu, Windows and macOS VMs with a terminal and a desktop - to run tests, builds, installers and live UI checks away from this machine. Use when work needs an OS this machine is not, a clean install, a real desktop on Windows, macOS or Linux, or should not load this machine; and when creating, updating or debugging a saved cloud environment. Covers the `grokcloud` API client, picking and maintaining environments, briefing the agent that operates the machine, the browser terminal and desktop, and the limits. No GPU compute - use `colab` for CUDA.
+description: Use Grok Build (formerly Cursor) cloud machines - Ubuntu, Windows and macOS VMs with a terminal and a desktop - to run tests, builds, installers and live UI checks away from this machine. Use when work needs an OS this machine is not, a clean install, a real desktop on Windows, macOS or Linux, or should not load this machine; and when creating, updating or debugging a saved cloud environment. Driven through the user's logged-in Chrome. Covers starting an agent on the right environment, briefing it, its terminal and desktop, maintaining environments, and the limits. No GPU compute - use `colab` for CUDA.
 ---
 
 # grok-cloud
@@ -21,39 +21,41 @@ For Unsloth work read [unsloth/README.md](unsloth/README.md) too: its environmen
 | Benchmarks, or anything where timing matters | your own machines: these are shared VMs and the CPU model varies |
 | A quick check this machine can do itself | this machine |
 
-## Client
+## Use the user's Chrome
 
-`scripts/grokcloud` (Python 3.9+, no dependencies) wraps the [Cloud Agents API](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints).
+Everything happens at https://cursor.com/agents and https://grok.com/dashboard/cloud-agents, **in the user's own Chrome, which is logged in**. Use the Claude in Chrome tools (`mcp__claude-in-chrome__*`). Do not use the browser inside the Claude app (`mcp__Claude_Browser__*`), Playwright or another fresh browser: they have no login. Do not use the Cloud Agents API either: it needs a key and prepaid credits, while agents started in the browser use the plan's allowance.
 
-**The key is the user's to create and enter.** They create one at https://grok.com/dashboard/api-keys and run `grokcloud login` in their own terminal, which stores it in the macOS Keychain. Over SSH the Keychain is locked: run `security unlock-keychain` first. On other systems set `CURSOR_API_KEY`. Never ask for the key in chat, print it, or put it on a command line. If a command says there is no key, ask the user to log in.
+If Chrome is not connected or shows a login page, ask the user to connect the extension or sign in. Never sign in for them. If you have no Chrome tools at all, say so and stop.
 
-```bash
-G=~/.agents/skills/grok-cloud/scripts/grokcloud
-$G env list                          # saved environments
-$G run unsloth-ubuntu -f brief.md    # start an agent there; prints its ID and URL
-$G wait bc-...                       # block until it ends, print its final message; exit 0 = finished
-$G send bc-... "Now run ..."         # follow-up on the same machine; --steer while it is still running
-$G artifacts bc-... -o out/          # download screenshots, recordings, logs
-$G cancel bc-... ; $G archive bc-...
-$G api GET agents/bc-.../usage       # any other endpoint
-```
+Work in a tab you opened, leave the user's tabs alone, and close yours at the end.
 
-- `run` puts a short preamble before your prompt: work on this machine, no commits, pushes or PRs, no secrets in output, report raw output. Your brief only needs the task.
-- Run `wait` as a background command, and let its exit wake you. **Exit 0 means the agent finished, not that the tests passed**: read the result.
-- Reuse one agent for related steps: the machine keeps its files. Start separate agents for independent work or different systems.
-- Give each `run` a `--name` the user will recognise in their list, and archive the agent when you are done with it.
+### Start an agent
 
-### No credits
+1. Open https://cursor.com/agents and click the environment name above the message box.
+2. Pick the saved environment by name. That also fixes the OS; picking bare repositories starts an unprepared Ubuntu machine.
+3. **Take a screenshot before typing the brief.** The picker keeps the last environment used, and text typed while its menu is closed becomes the prompt.
+4. Type the brief as one line, because Enter sends it. Send it with Enter.
+5. Note the agent's URL, `https://cursor.com/agents/bc-...`: it is how you come back.
 
-With no prepaid credits, `run` fails with `usage_limit_exceeded` for every model, even with plan allowance left. Buying credits is the user's decision. An agent started in the browser uses the allowance, and the API can drive it from there:
+### Follow it
 
-1. Open https://cursor.com/agents, pick the saved environment by name, and check with a screenshot that the picker shows it: it keeps the last one used, and text typed while it is closed becomes the prompt. Then send `Do not run anything yet. Reply with exactly: READY`.
-2. Take the ID from the page's URL, or from `$G ls`.
-3. `$G send --first bc-... -f brief.md`, then `wait` and `artifacts` as usual. `--first` adds the rules that `run` adds.
+- While it works, the send button is a stop button. Read the result with `get_page_text`, not from screenshots. Wait about 6 seconds after opening the page: read too early, it returns only the sidebar.
+- Do not sit and watch: do other work, then reload the page and read it. Pages go stale, so reload before concluding that nothing happened.
+- **Finished means the agent stopped, not that the tests passed**: read the result.
+- Send follow-ups in the same chat for related steps: the machine keeps its files. Start separate agents for independent work or different systems.
+- The right panel has **Terminal** and **Desktop**, on the same machine the agent uses. Use them for UI checks, to watch an app live, or to poke at a failure by hand.
+- Screenshots and recordings the agent saves as artifacts show in the chat. Downloading a file to the user's computer needs their yes.
+- When you are done, archive the chat: `…` at the top right → **Archive**. Archive only chats you started.
 
 ## Brief
 
-The agent starts with no knowledge of your conversation. Say:
+The agent starts with no knowledge of your conversation. Begin with these rules:
+
+```text
+Do the work on this machine, in the environment already set up here; run the commands, do not reason about what they would do. Do not commit, push, open pull requests, or change code beyond the task. Never print, log or screenshot secret values; refer to secrets by name. In your final message give, for each step, the exact command, its exit code and the relevant raw output, and say plainly what failed or was not run. Save screenshots and long logs as artifacts.
+```
+
+Then say:
 
 1. **Which code**: the exact repository and ref to check out, and to report the commit it got.
 2. **Which commands**, in order, verbatim. It is a new shell on a machine you have not seen, so use absolute paths.
@@ -63,35 +65,25 @@ The agent starts with no knowledge of your conversation. Say:
 
 Treat its report as a claim. For anything that matters ask for the raw output, or open the terminal and look.
 
-## Browser
-
-Use it for what the API cannot do: `https://cursor.com/agents/<id>` has **Terminal** and **Desktop** in the right panel, on the same machine the agent uses. Good for UI checks, watching an app live, or poking at a failure by hand. With browser tools:
-
-- To start a chat there, pick the saved environment by name in the project picker. That also fixes the OS. Picking bare repositories instead starts an unprepared Ubuntu machine.
-- Enter sends the message, so type a brief as one line.
-- Pages go stale: reload before concluding that nothing happened.
-
 ## Create and maintain an environment
 
 Keep the setup script in a repository and make the environment's `install` a one-liner that fetches and runs it. Then changing the setup means pushing the script and starting a Build, never editing the environment.
 
-Definitions live in a JSON file such as [unsloth/environments.json](unsloth/environments.json): `name`, `repos`, and `environment`, which is an [environment.json](https://docs.grok.com/build/agents-window/cloud-agent/configuration-in-code).
+Record each environment in a JSON file such as [unsloth/environments.json](unsloth/environments.json): name, repositories, platform and install script. Nothing reads that file; it is the copy to paste from and to compare with, so change it together with the dashboard. Print an install script ready to paste with `jq -r '.[] | select(.name=="NAME") | .environment.install' FILE`.
 
-```bash
-$G env apply unsloth/environments.json   # create what is missing, update what differs
-$G env build NAME                        # after changing the setup script
-$G env wait NAME                         # block until the newest Build ends (run in the background)
-$G env builds NAME                       # status of the last Builds
-$G env log NAME [BUILD]                  # why one failed
-```
+On the [dashboard](https://grok.com/dashboard/cloud-agents) → **Environments**:
 
-Without a key, use the [dashboard](https://grok.com/dashboard/cloud-agents) → **Environments** → **New environment** → repositories, name, platform → **Skip & save**, then turn on **Install script** in its page. **Trigger build** defaults to a draft, which agents do not start from; turn that off.
+- **Create:** **New environment** → repositories, name, platform → **Skip & save**, then turn on **Install script** in its page and paste it.
+- **Build after changing the setup script:** the environment's page → **Trigger build**. It defaults to a draft, which agents do not start from; turn that off.
+- **Check a Build:** the **Builds** list on the same page has its status, duration and log. Saving a changed configuration starts one by itself.
+
+Rules:
 
 - Test a changed script on a running agent first (`bash setup.sh`), then push and Build. An agent keeps its old Build when the newest one fails, so a broken script shows up as stale code, not as an error.
 - An install script must be safe to rerun, must not wait for input, and must fail loudly: check `$LASTEXITCODE` in PowerShell.
 - Personal secrets reach agents, not Builds, and only agents started after the secret was added. The user adds them under [Secrets](https://grok.com/dashboard/cloud-agents/secrets/personal).
-- An agent that ends in `ERROR` without a message: open its page, which shows the reason; the API does not return it.
-- Deleting an environment or agent cannot be undone, so the client has no command for it. Ask the user.
+- An agent that ends in `ERROR` without a message: open its page, which shows the reason.
+- Deleting an environment or agent cannot be undone. Ask the user.
 
 ## Limits
 
@@ -99,10 +91,10 @@ Without a key, use the [dashboard](https://grok.com/dashboard/cloud-agents) → 
 - Windows and macOS are in beta. macOS can be out of capacity (`No capacity is available`): retry later. No Docker on macOS.
 - Processes stop when an agent goes idle and its machine sleeps; files stay. Start servers again after a pause.
 - A machine is not permanent (macOS: 7 days at most). Copy out what you need as artifacts.
-- Grok and Composer models use the plan's weekly allowance, [third-party models](https://docs.grok.com/build/agents-window/models-and-pricing) prepaid credits. Tokens used: `api GET agents/ID/usage`.
+- Grok and Composer models use the plan's weekly allowance, [third-party models](https://docs.grok.com/build/agents-window/models-and-pricing) prepaid credits, which are the user's to buy. Leave the model on Auto unless there is a reason.
 
 ## Docs
 
-[Overview](https://docs.grok.com/build/agents-window/cloud-agent) · [setup](https://docs.grok.com/build/agents-window/cloud-agent/setup) · [environment.json](https://docs.grok.com/build/agents-window/cloud-agent/configuration-in-code) · [Builds](https://docs.grok.com/build/agents-window/cloud-agent/builds) · [Windows](https://docs.grok.com/build/agents-window/cloud-agent/windows) · [macOS](https://docs.grok.com/build/agents-window/cloud-agent/macos) · [capabilities](https://docs.grok.com/build/agents-window/cloud-agent/capabilities) · [security and network](https://docs.grok.com/build/agents-window/cloud-agent/security-network) · [API endpoints](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints) · [API keys](https://docs.grok.com/build/agents-window/security/api-keys)
+[Overview](https://docs.grok.com/build/agents-window/cloud-agent) · [setup](https://docs.grok.com/build/agents-window/cloud-agent/setup) · [environment.json](https://docs.grok.com/build/agents-window/cloud-agent/configuration-in-code) · [Builds](https://docs.grok.com/build/agents-window/cloud-agent/builds) · [Windows](https://docs.grok.com/build/agents-window/cloud-agent/windows) · [macOS](https://docs.grok.com/build/agents-window/cloud-agent/macos) · [capabilities](https://docs.grok.com/build/agents-window/cloud-agent/capabilities) · [security and network](https://docs.grok.com/build/agents-window/cloud-agent/security-network)
 
 The product changes quickly. When this file and the docs disagree, trust the docs and fix this file.

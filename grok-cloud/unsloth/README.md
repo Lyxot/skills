@@ -4,7 +4,7 @@ Environments `unsloth-ubuntu`, `unsloth-macos` and `unsloth-windows` hold the fo
 
 | File | What it does |
 |---|---|
-| `environments.json` | the three environments, for `grokcloud env apply` |
+| `environments.json` | the three environments' settings, as entered on the dashboard |
 | `setup.sh`, `setup.ps1` | the whole setup; run by every Build, safe to rerun |
 | `checkout.sh` | checks out upstream, or the refs you name; all three systems |
 | `check.py` | prints versions, fails if Unsloth is not imported from the checkouts |
@@ -42,6 +42,8 @@ Python changes take effect at once, since both packages are editable. When the r
 A PR's code runs with the agent's secrets in its environment. Read a PR from someone you do not know before running it here.
 
 ## Brief to copy
+
+Put the rules from [SKILL.md](../SKILL.md#brief) in front, and type it all as one line.
 
 ```text
 1. Run: bash ~/skills/grok-cloud/unsloth/checkout.sh unsloth=pr/1234
