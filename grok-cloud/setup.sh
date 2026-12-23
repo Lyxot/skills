@@ -48,7 +48,7 @@ step "Check"
 cd "$HOME"
 "$VENV_PY" - <<'EOF'
 import importlib.metadata as md, platform, sys
-import torch, unsloth_zoo
+import torch, unsloth, unsloth_zoo  # unsloth_zoo refuses to load before unsloth
 print("python", platform.python_version(), sys.executable)
 print("unsloth-zoo from", unsloth_zoo.__file__)
 for name in ("unsloth", "unsloth-zoo", "torch", "transformers", "mlx", "mlx-vlm", "pytest", "playwright"):

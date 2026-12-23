@@ -52,7 +52,7 @@ Step 'Check'
 $Check = Join-Path $env:TEMP 'unsloth_env_check.py'
 @'
 import importlib.metadata as md, platform, sys
-import torch, unsloth_zoo
+import torch, unsloth, unsloth_zoo  # unsloth_zoo refuses to load before unsloth
 print("python", platform.python_version(), sys.executable)
 print("unsloth-zoo from", unsloth_zoo.__file__)
 for name in ("unsloth", "unsloth-zoo", "torch", "transformers", "pytest", "playwright"):
