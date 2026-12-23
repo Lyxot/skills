@@ -48,7 +48,11 @@ machine were hot, until `hwgate resume-stable`; running jobs, jobs without
 
 Jobs share a slot: up to SLOT_PARALLEL of them hold one at a time, because work
 that is not being timed loses little to running alongside other work. --stable is
-what asks for its slots alone. A
+what asks for its slots alone, and at most STABLE_BESIDE job runs beside it in a
+slot it leaves free: others wait for that seat, and it waits to start until no
+more than that are left. Once its own slots are free, jobs behind it in the queue
+wait too, so they cannot keep it out; those ahead of it still go first. Jobs
+started inside another job and --user-override are not counted or held back. A
 job waiting for a whole slot raises a barrier, so overlapping sharers cannot
 starve it. --priority N (default 0) orders waiters: a job does not start while
 one with a higher priority waits for a slot it needs, and drops any barrier it
@@ -224,6 +228,8 @@ ADMIT_WAIT = 10.0
 WAIT_REMINDER = 60.0
 # Jobs share a slot. This is how many may hold one at once; --stable takes the slots it claims alone.
 SLOT_PARALLEL = 6
+# How many jobs may run beside a --stable one, in the slot it leaves free: they share its heat and memory bandwidth.
+STABLE_BESIDE = 1
 # What status shows for a job that names no --cpus: a share of the cores among this many jobs.
 # Declared cores are reported only; they never hold a job back.
 FAIR_SHARE_JOBS = 3
@@ -1489,7 +1495,7 @@ def admit_lock(timeout=ADMIT_WAIT):
             log(message)
 
 
-def new_lease(cpus, slots, shared, mem=0, agent="", group=None):
+def new_lease(cpus, slots, shared, mem=0, agent="", group=None, stable=False, within=None):
     """Create this job's reservation, locked, and return (fd, path).
 
     The name is unique rather than the wrapper's pid: a pid names a job only
@@ -1503,7 +1509,8 @@ def new_lease(cpus, slots, shared, mem=0, agent="", group=None):
     # once the job starts: the admit lock is released in between, and a seat this
     # lease does not yet claim would be handed to someone else.
     write_lease(fd, {"cpus": cpus, "slots": sorted(slots), "shared": sorted(shared), "mem": mem,
-                     "agent": agent, "group": group, "started": time.time()})
+                     "agent": agent, "group": group, "stable": stable, "within": within,
+                     "started": time.time()})
     return fd, path
 
 
@@ -1516,7 +1523,8 @@ def read_lease(path):
     """
     try:
         with open(path) as f:
-            lease = json.load(f)
+            # A rewrite can leave old bytes after the new record for a moment; the record is first.
+            lease = json.JSONDecoder().raw_decode(f.read())[0]
         lease["cpus"] = max(0, int(lease["cpus"]))
         # A lease from a version that did not record slots is read as holding every
         # one, for the same reason an unreadable lease is: only over-counting is safe.
@@ -1535,6 +1543,12 @@ def read_lease(path):
 def slot_occupants(slot, leases):
     """How many live jobs hold this slot; read_lease guarantees every lease names its."""
     return sum(1 for lease in leases if slot in lease["slots"])
+
+
+def jobs_beside(slots, leases):
+    """The jobs running beside a --stable job on these slots; one started inside another job is part of that job."""
+    return [lease for lease in leases if lease["slots"] and not lease.get("stable") and not lease.get("within")
+            and not set(lease["slots"]) & set(slots)]
 
 
 def scan_leases(reap=False):
@@ -1953,12 +1967,20 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
                     continue
                 if not stable and waiter.get("priority", 0) == priority and blocked_elsewhere(waiter, need, leases):
                     continue
+                theirs = set(waiter.get("needs", ()))
+                # Its own slots are free, so all it may wait for is the jobs beside it to end: one more would delay it.
+                crowded = waiter.get("stable") and len(jobs_beside(theirs, leases)) >= STABLE_BESIDE and not any(
+                    slot_occupants(slot, leases) for slot in theirs)
                 # --stable jobs also queue behind each other, whatever slots they claim: one runs at a time.
-                if set(waiter.get("needs", ())) & need or (stable and waiter.get("stable")):
+                if theirs & need or crowded or (stable and waiter.get("stable")):
                     first = Behind(first)
                     first.yields = waiter.get("yields")
                     return refuse(first)
             ahead_mem += stable_ahead_mem
+        running = next((lease for lease in leases if lease.get("stable")), None)
+        if running and share and not nested and len(jobs_beside(running["slots"], leases)) >= STABLE_BESIDE:
+            return refuse("a --stable job is running: {}; at most {} other job runs beside it".format(
+                describe_holder(running), STABLE_BESIDE))
         for slot in sorted(share):
             taken = slot_occupants(slot, leases)
             if taken >= SLOT_PARALLEL:
@@ -1981,9 +2003,8 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
         if stable:
             fd = try_lock(STABLE_LOCK)
             if fd is None:
-                running = [lease for lease in leases if lease.get("stable")]
                 return refuse("another --stable job is running{}; one runs at a time".format(
-                    ": " + describe_holder(running[0]) if running else ""))
+                    ": " + describe_holder(running) if running else ""))
             fds[STABLE_LOCK] = fd
         # Take slots all-or-nothing, never holding one while waiting for another.
         for slot in [s for s in SLOTS if s in need]:
@@ -1997,13 +2018,18 @@ def try_admit(requested, want, held, stable, barriers, override=False, priority=
                     slot in l["shared"] for l in leases) else set()
                 return refuse(reason, sharers, fds.values())
             fds[slot] = fd
+        beside = jobs_beside(need, leases) if stable and not override else ()
+        if len(beside) > STABLE_BESIDE:
+            return refuse("{} jobs are running on the other slot; a --stable job starts with at most {} beside it".format(
+                len(beside), STABLE_BESIDE), fds=fds.values())
         sync_barriers(barriers, set())
         notice = sharing_notice(share, want, leases)
         if notice:
             log(notice)
-        lease_fd, lease = new_lease(want, [s for s in fds if s in SLOTS], share, mem, agent, group)
         # The group a nested job runs within: its memory counts towards that job's claim.
-        return fds, (lease_fd, lease, os.getpgrp() if nested else None), share, None
+        within = os.getpgrp() if nested else None
+        lease_fd, lease = new_lease(want, [s for s in fds if s in SLOTS], share, mem, agent, group, stable, within)
+        return fds, (lease_fd, lease, within), share, None
 
 
 def too_hot_to_start(state, cooldown, warm_cooldown, stable):
@@ -2818,9 +2844,12 @@ def render_status(args, paint, columns, sampler=None):
             line = paint.label(slot) + paint("free", "green")
         elif shared_fd is not None:
             os.close(shared_fd)
-            seats = slot_occupants(slot, leases)
-            line = paint.label(slot) + paint("{} of {} jobs".format(seats, SLOT_PARALLEL), "yellow") + paint.bar(
-                seats / SLOT_PARALLEL, SLOT_PARALLEL)
+            seats, seating = slot_occupants(slot, leases), SLOT_PARALLEL
+            bench = next((lease for lease in leases if lease.get("stable")), None)
+            if bench:
+                seats, seating = len(jobs_beside(bench["slots"], leases)), STABLE_BESIDE
+            line = paint.label(slot) + paint("{} of {} jobs".format(seats, seating), "yellow") + paint.bar(
+                min(1, seats / seating), seating)
         else:
             info = None if holders else read_info(slot)
             if info:

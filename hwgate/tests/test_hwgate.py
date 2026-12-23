@@ -2971,6 +2971,79 @@ def test_waiting_stable_jobs_keep_only_their_largest_claim_free(monkeypatch, tmp
     assert refused[3] and "30.0 GiB claimed by --mem jobs waiting ahead" in refused[3], refused[3]
 
 
+def test_only_one_job_runs_beside_a_stable_one(monkeypatch, tmp_path):
+    hw = load_hwgate()
+    monkeypatch.setattr(hw, "STATE_DIR", str(tmp_path))
+    for d in ("leases", "queue"):
+        (tmp_path / d).mkdir()
+    queue = []
+    monkeypatch.setattr(hw, "read_queue", lambda: queue)
+
+    def admit(leases, needs, stable=False, held=(), **kwargs):
+        monkeypatch.setattr(hw, "scan_leases", lambda reap=False: leases)
+        fds, lease, _, reason = hw.try_admit({needs} | set(held), 0, set(held), stable, {}, since=100, **kwargs)
+        if reason is None:
+            # Known before the job itself has started.
+            record = hw.read_lease(lease[1])
+            assert (record["stable"], record["within"]) == (stable, os.getpgrp() if held else None)
+            for fd in [*fds.values(), lease[0]]:
+                os.close(fd)
+        return reason
+
+    def lease(slot, **extra):
+        return {"path": "/x/1-a", "cpus": 0, "slots": [slot], "shared": [slot], "mem": 0, **extra}
+
+    for mine, other in (("gpu", "cpu"), ("cpu", "gpu")):
+        bench, beside = lease(mine, shared=[], stable=True), lease(other)
+        inside = lease(other, within=7)
+        assert admit([bench], other) is None
+        assert admit([bench, inside, lease(other, slots=[])], other) is None
+        assert "at most 1 other job runs beside it" in admit([bench, beside], other)
+        assert admit([bench, beside], other, override=True) is None
+        # A nested job never waits: its parent may be what the others wait for.
+        assert admit([bench, beside], other, held=(mine,)) is None
+        # Starting, the --stable job waits until one is left.
+        assert admit([beside, inside], mine, stable=True) is None
+        assert "2 jobs are running on the other slot" in admit([beside, beside], mine, stable=True)
+        assert admit([beside, beside], mine, stable=True, override=True) is None
+        # Later jobs do not take the place of those it waits for, but fill the slot while its own is still in use.
+        queue[:] = [{"pid": 10, "stable": True, "needs": [mine], "since": 1}]
+        assert admit([], other) is None
+        assert admit([beside], other) == "pid 10 has waited longer and goes first"
+        assert admit([beside, lease(mine)], other) is None
+        queue[0]["yields"] = "heat"
+        assert admit([beside], other) is None
+        queue.clear()
+
+
+def test_a_lease_read_while_a_shorter_record_replaces_it_keeps_what_it_says(tmp_path):
+    hw = load_hwgate()
+    path = tmp_path / "1-a.json"
+    path.write_text('{"cpus": 2, "slots": ["gpu"], "shared": [], "stable": true}"old": 1}')
+    lease = hw.read_lease(str(path))
+    assert lease["stable"] is True and lease["slots"] == ["gpu"]
+
+
+def test_a_stable_job_starts_once_one_job_is_left_beside_it(gate):
+    first = gate.background("run", "--needs", "cpu", "--", "sleep", "20")
+    gate.background("run", "--needs", "cpu", "--", "sleep", "20")
+    wait_for_status(gate, "cpu: 2 of 6 jobs")
+    bench = queued_waiter(gate, "--needs", "gpu", "--stable", "--max-wait", "30", "--", "sleep", "20", HWGATE_COOLDOWN=0,
+                          HWGATE_STABLE_COOLDOWN=0)
+    try:
+        wait_for_status(gate, "2 jobs are running on the other slot")
+        late = gate("run", "--needs", "cpu", "--max-wait", "0.5", "--", "true")
+        assert late.returncode == 75 and "pid {} ".format(bench.pid) in late.stderr, late.stderr
+        first.terminate()
+        wait_for_status(gate, "gpu: busy")
+        wait_for_status(gate, "cpu: 1 of 1 jobs")
+        late = gate("run", "--needs", "cpu", "--max-wait", "0.5", "--", "true")
+        assert late.returncode == 75 and "at most 1 other job runs beside it" in late.stderr, late.stderr
+    finally:
+        bench.terminate()
+        bench.wait(timeout=20)
+
+
 def test_an_agents_jobs_finish_together_end_to_end(gate, tmp_path):
     """a2 is queued after b1, and once a1, the only other job of a's, has already started."""
     order = tmp_path / "order"
