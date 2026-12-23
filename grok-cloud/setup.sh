@@ -17,7 +17,11 @@ if [ "$(uname -s)" = Darwin ]; then
     done
 else
     sudo apt-get update
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake ninja-build curl git
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        build-essential cmake ninja-build curl git bubblewrap
+    # The image points these at Clang, which cannot find libstdc++ there.
+    sudo update-alternatives --set cc /usr/bin/gcc
+    sudo update-alternatives --set c++ /usr/bin/g++
 fi
 
 step "Submodules"
