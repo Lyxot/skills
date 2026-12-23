@@ -187,7 +187,7 @@ def cmd_run(args):
 
 
 def cmd_send(args):
-    body = {"prompt": {"text": prompt_text(args)}}
+    body = {"prompt": {"text": (PREAMBLE if args.first else "") + prompt_text(args)}}
     if args.steer:
         body["delivery"] = "steer"
     call("POST", f"agents/{args.agent}/runs", body)
@@ -283,9 +283,10 @@ def parser():
 
     run = add(sub, "run", cmd_run, "start an agent on an environment; prints its ID and URL", "env")
     run.add_argument("--name", help="chat title")
-    # Named, because the API's own fallback can be a retired model or one paid from credits.
+    # Named, because the API's own fallback can be a retired model.
     run.add_argument("--model", default="grok-4.7", help="ID from `api GET models`; default: %(default)s")
     send = add(sub, "send", cmd_send, "send a follow-up to an idle agent", "agent")
+    send.add_argument("--first", action="store_true", help="add the rules `run` adds, for an agent started in the browser")
     send.add_argument("--steer", action="store_true", help="reach an agent that is still running")
     for command in (run, send):
         command.add_argument("prompt", nargs="?")
@@ -309,7 +310,9 @@ def main():
     try:
         args.func(args)
     except urllib.error.HTTPError as error:
-        sys.exit(f"HTTP {error.code}: {error.read().decode(errors='replace')}")
+        text = error.read().decode(errors="replace")
+        hint = "\nstart the agent in the browser instead: see `No credits` in SKILL.md" if "usage_limit_exceeded" in text else ""
+        sys.exit(f"HTTP {error.code}: {text}{hint}")
     except (urllib.error.URLError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))
 

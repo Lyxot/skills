@@ -43,6 +43,14 @@ $G api GET agents/bc-.../usage       # any other endpoint
 - Reuse one agent for related steps: the machine keeps its files. Start separate agents for independent work or different systems.
 - Give each `run` a `--name` the user will recognise in their list, and archive the agent when you are done with it.
 
+### No credits
+
+With no prepaid credits, `run` fails with `usage_limit_exceeded` for every model, even with plan allowance left. Buying credits is the user's decision. An agent started in the browser uses the allowance, and the API can drive it from there:
+
+1. Open https://cursor.com/agents, pick the saved environment by name, send `Do not run anything yet. Reply with exactly: READY`.
+2. Take the ID from the page's URL, or from `$G ls`.
+3. `$G send --first bc-... -f brief.md`, then `wait` and `artifacts` as usual. `--first` adds the rules that `run` adds.
+
 ## Brief
 
 The agent starts with no knowledge of your conversation. Say:
@@ -91,7 +99,7 @@ Without a key, use the [dashboard](https://grok.com/dashboard/cloud-agents) → 
 - Windows and macOS are in beta. macOS can be out of capacity (`No capacity is available`): retry later. No Docker on macOS.
 - Processes stop when an agent goes idle and its machine sleeps; files stay. Start servers again after a pause.
 - A machine is not permanent (macOS: 7 days at most). Copy out what you need as artifacts.
-- Grok and Composer models use the plan's weekly allowance; [third-party models](https://docs.grok.com/build/agents-window/models-and-pricing) are paid from prepaid credits. With no credits, those and `default` (Auto) fail with `usage_limit_exceeded`: use the client's default model, and never buy credits yourself. Tokens used: `api GET agents/ID/usage`.
+- Grok and Composer models use the plan's weekly allowance, [third-party models](https://docs.grok.com/build/agents-window/models-and-pricing) prepaid credits. Tokens used: `api GET agents/ID/usage`.
 
 ## Docs
 
