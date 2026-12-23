@@ -33,6 +33,8 @@ bash ~/skills/grok-cloud/unsloth/checkout.sh unsloth-zoo=fork:my-fix   # a branc
 
 **Never add upstream as a git remote.** The checkouts must stay the forks: with a remote that the GitHub connection does not cover, the platform ends the agent with `Access to unslothai/... was denied`. `checkout.sh` fetches upstream's public URL instead.
 
+**Never ask for `git remote -v` or `.git/config`.** The platform puts a GitHub access token in the remote's URL, so the output would carry it.
+
 A ref can also be an upstream branch, tag or full commit SHA. On Windows run it with Git's bash: `& 'C:\Program Files\Git\bin\bash.exe' "$HOME/skills/grok-cloud/unsloth/checkout.sh" ...`.
 
 Python changes take effect at once, since both packages are editable. When the ref changes dependencies, the installer or Unsloth Studio's frontend, run `setup.sh` / `setup.ps1` with the same arguments instead; it does the checkout itself. It installs what `unsloth`'s installer asks for; a dependency that only an `unsloth-zoo` ref adds has to be installed by hand (`uv pip install --python <venv python> ...`).
