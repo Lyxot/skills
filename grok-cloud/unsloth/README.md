@@ -6,7 +6,7 @@ Environments `unsloth-ubuntu`, `unsloth-macos` and `unsloth-windows` hold the fo
 |---|---|
 | `environments.json` | the three environments, for `grokcloud env apply` |
 | `setup.sh`, `setup.ps1` | the whole setup; run by every Build, safe to rerun |
-| `checkout.sh` | adds the `upstream` remotes and checks out upstream or the refs you name; all three systems |
+| `checkout.sh` | checks out upstream, or the refs you name; all three systems |
 | `check.py` | prints versions, fails if Unsloth is not imported from the checkouts |
 
 The scripts name no versions on purpose: the checkout's `install.sh` / `install.ps1` decides what goes into the venv. Keep it that way, so they only change when the steps do.
@@ -30,6 +30,8 @@ bash ~/skills/grok-cloud/unsloth/checkout.sh                           # all fou
 bash ~/skills/grok-cloud/unsloth/checkout.sh unsloth=pr/1234           # one upstream PR, the rest at upstream
 bash ~/skills/grok-cloud/unsloth/checkout.sh unsloth-zoo=fork:my-fix   # a branch pushed to the fork
 ```
+
+**Never add upstream as a git remote.** The checkouts must stay the forks: with a remote that the GitHub connection does not cover, the platform ends the agent with `Access to unslothai/... was denied`. `checkout.sh` fetches upstream's public URL instead.
 
 A ref can also be an upstream branch, tag or full commit SHA. On Windows run it with Git's bash: `& 'C:\Program Files\Git\bin\bash.exe' "$HOME/skills/grok-cloud/unsloth/checkout.sh" ...`.
 

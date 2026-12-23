@@ -72,7 +72,7 @@ def pages(path, /, **query):
 
 
 def find_env(name, owner=None):
-    return next((e for e in pages("environments", query=name, owner=owner) if e["name"] == name), None)
+    return next((e for e in pages("environments", query=name, owner=owner) if e.get("name") == name), None)
 
 
 def env_id(name):
@@ -105,7 +105,7 @@ def cmd_logout(args):
 def cmd_env_list(args):
     for env in pages("environments"):
         repos = ", ".join(r["url"].split("/", 3)[-1] for r in env["repos"])
-        print(f"{env['name']}\t{env['id']}\t{repos}")
+        print(env.get("name") or "(unnamed)", env["id"], repos, sep="\t")
 
 
 def cmd_env_apply(args):
@@ -202,7 +202,9 @@ def cmd_wait(args):
     print(run.get("result") or "(no final message)")
     print(f"=== {run['status']} after {run.get('durationMs', 0) // 1000}s ===")
     for branch in run.get("git", {}).get("branches", []):
-        print("pushed:", branch["repoUrl"], branch.get("branch"), branch.get("prUrl", ""))
+        # Repositories without a pushed branch are listed too.
+        if branch.get("branch"):
+            print("pushed:", branch["repoUrl"], branch["branch"], branch.get("prUrl", ""))
     sys.exit(run["status"] != "FINISHED")
 
 

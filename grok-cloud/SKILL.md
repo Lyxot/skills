@@ -81,6 +81,7 @@ Without a key, use the [dashboard](https://grok.com/dashboard/cloud-agents) → 
 - Test a changed script on a running agent first (`bash setup.sh`), then push and Build. An agent keeps its old Build when the newest one fails, so a broken script shows up as stale code, not as an error.
 - An install script must be safe to rerun, must not wait for input, and must fail loudly: check `$LASTEXITCODE` in PowerShell.
 - Personal secrets reach agents, not Builds, and only agents started after the secret was added. The user adds them under [Secrets](https://grok.com/dashboard/cloud-agents/secrets/personal).
+- An agent that ends in `ERROR` without a message: open its page, which shows the reason; the API does not return it.
 - Deleting an environment or agent cannot be undone, so the client has no command for it. Ask the user.
 
 ## Limits

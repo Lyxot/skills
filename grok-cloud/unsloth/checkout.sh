@@ -37,19 +37,21 @@ for repo in unsloth unsloth-zoo llama.cpp stable-diffusion.cpp; do
         echo "$dir has local changes; commit or discard them first" >&2
         exit 1
     fi
-    git -C "$dir" remote add upstream "$(upstream_of "$repo")" 2>/dev/null ||
-        git -C "$dir" remote set-url upstream "$(upstream_of "$repo")"
+    # Upstream is fetched by URL, never saved as a remote: Grok Build ends an agent with "Access to
+    # unslothai/... was denied" when a checkout has a remote its GitHub connection does not cover.
+    git -C "$dir" remote remove upstream 2>/dev/null || true
+    upstream="$(upstream_of "$repo")"
 
     if [ -z "$ref" ]; then
-        branch="$(git -C "$dir" ls-remote --symref upstream HEAD | sed -n 's|^ref: refs/heads/\([^[:space:]]*\).*|\1|p')"
-        git -C "$dir" fetch -q upstream "$branch"
+        branch="$(git -C "$dir" ls-remote --symref "$upstream" HEAD | sed -n 's|^ref: refs/heads/\([^[:space:]]*\).*|\1|p')"
+        git -C "$dir" fetch -q "$upstream" "$branch"
     else
         # Not the default branch's name: a verified ref must not pass for main.
         branch="verify"
         case "$ref" in
-            pr/*) git -C "$dir" fetch -q upstream "pull/${ref#pr/}/head" ;;
+            pr/*) git -C "$dir" fetch -q "$upstream" "pull/${ref#pr/}/head" ;;
             fork:*) git -C "$dir" fetch -q origin "${ref#fork:}" ;;
-            *) git -C "$dir" fetch -q upstream "$ref" ;;
+            *) git -C "$dir" fetch -q "$upstream" "$ref" ;;
         esac
     fi
     git -C "$dir" checkout -q --no-track -B "$branch" FETCH_HEAD
