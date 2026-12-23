@@ -47,7 +47,7 @@ $G api GET agents/bc-.../usage       # any other endpoint
 
 With no prepaid credits, `run` fails with `usage_limit_exceeded` for every model, even with plan allowance left. Buying credits is the user's decision. An agent started in the browser uses the allowance, and the API can drive it from there:
 
-1. Open https://cursor.com/agents, pick the saved environment by name, send `Do not run anything yet. Reply with exactly: READY`.
+1. Open https://cursor.com/agents, pick the saved environment by name, and check with a screenshot that the picker shows it: it keeps the last one used, and text typed while it is closed becomes the prompt. Then send `Do not run anything yet. Reply with exactly: READY`.
 2. Take the ID from the page's URL, or from `$G ls`.
 3. `$G send --first bc-... -f brief.md`, then `wait` and `artifacts` as usual. `--first` adds the rules that `run` adds.
 
