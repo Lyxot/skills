@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Small client for the Grok Build Cloud Agents API: run work on a saved cloud environment.
+
+API reference: https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints
+The key comes from CURSOR_API_KEY, or from the macOS Keychain after `grokcloud login`.
+"""
+
+import argparse
+import base64
+import getpass
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = "https://api.cursor.com/v1"
+KEYCHAIN = "grokcloud-api-key"
+DONE = ("FINISHED", "ERROR", "CANCELLED", "EXPIRED")
+
+PREAMBLE = """\
+You are operating this cloud machine for someone who will read only your final message.
+- Do the work on this machine, in the environment that is already set up here. Do not substitute reasoning for running a command.
+- Do not commit, push, open pull requests, or change code beyond what the task asks for.
+- Never print, log or screenshot secret values; refer to secrets by name.
+- Final message: for each step, the exact command, its exit code and the relevant raw output. Say plainly what failed or was not run. Save screenshots, recordings and long logs as artifacts and list their names.
+
+Task:
+"""
+
+
+def key():
+    if value := os.environ.get("CURSOR_API_KEY"):
+        return value
+    if sys.platform == "darwin":
+        found = subprocess.run(
+            ["security", "find-generic-password", "-s", KEYCHAIN, "-w"], check=False, capture_output=True, text=True
+        )
+        if found.returncode == 0:
+            return found.stdout.strip()
+    sys.exit("no API key: the user must run `grokcloud login`, or set CURSOR_API_KEY")
+
+
+def call(method, path, body=None, /, **query):
+    query = {k: v for k, v in query.items() if v is not None}
+    url = f"{API}/{path.lstrip('/')}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
+    request = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode())
+    request.add_header("Authorization", "Basic " + base64.b64encode(f"{key()}:".encode()).decode())
+    request.add_header("Content-Type", "application/json")
+    request.add_header("User-Agent", "grokcloud")
+    with urllib.request.urlopen(request, timeout=60) as response:
+        text = response.read()
+    return json.loads(text) if text else {}
+
+
+def pages(path, /, **query):
+    while True:
+        page = call("GET", path, **query)
+        yield from page["items"]
+        if not page.get("nextCursor"):
+            return
+        query["cursor"] = page["nextCursor"]
+
+
+def find_env(name, owner=None):
+    return next((e for e in pages("environments", query=name, owner=owner) if e["name"] == name), None)
+
+
+def env_id(name):
+    env = find_env(name)
+    return env["id"] if env else sys.exit(f"no environment named {name}; see `grokcloud env list`")
+
+
+def show(value):
+    print(json.dumps(value, indent=2))
+
+
+def cmd_login(args):
+    if sys.platform != "darwin":
+        sys.exit("login uses the macOS Keychain; set CURSOR_API_KEY on this system")
+    print("Create a key at https://grok.com/dashboard/api-keys, then paste it below (it is not shown).")
+    # A trailing -w makes `security` ask for the key itself, so it is never an argument.
+    subprocess.run(
+        ["security", "add-generic-password", "-U", "-s", KEYCHAIN, "-a", getpass.getuser(), "-w"], check=True
+    )
+    os.environ.pop("CURSOR_API_KEY", None)
+    print("saved; the API accepts it as key", repr(call("GET", "me").get("apiKeyName")))
+
+
+def cmd_logout(args):
+    subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN], check=True, capture_output=True)
+
+
+def cmd_env_list(args):
+    for env in pages("environments"):
+        repos = ", ".join(r["url"].split("/", 3)[-1] for r in env["repos"])
+        print(f"{env['name']}\t{env['id']}\t{repos}")
+
+
+def cmd_env_apply(args):
+    for want in json.loads(pathlib.Path(args.file).read_text()):
+        body = {"repos": want["repos"], "environmentJson": json.dumps(want["environment"])}
+        env = find_env(want["name"], owner="personal")
+        if env is None:
+            call("POST", "environments", {"owner": "personal", "name": want["name"], **body})
+            print(f"{want['name']}: created")
+            continue
+        now = call("GET", f"environments/{env['id']}")
+        same = json.loads(now.get("environmentJson") or "{}") == want["environment"]
+        if same and {r["url"] for r in now["repos"]} == {r["url"] for r in want["repos"]}:
+            print(f"{want['name']}: unchanged")
+        else:
+            call("PATCH", f"environments/{env['id']}", body)
+            print(f"{want['name']}: updated")
+
+
+def cmd_env_build(args):
+    print(call("POST", f"environments/{env_id(args.env)}/builds", {})["id"])
+
+
+def cmd_env_builds(args):
+    for build in call("GET", f"environments/{env_id(args.env)}/builds", limit=10)["items"]:
+        note = " draft" if build["draft"] else ""
+        failure = build.get("failure") or {}
+        print(build["id"], build["status"], build["trigger"], build["createdAt"], failure.get("type", "") + note)
+
+
+def cmd_env_log(args):
+    env = env_id(args.env)
+    build = args.build or next((b["id"] for b in call("GET", f"environments/{env}/builds", limit=1)["items"]), None)
+    if not build:
+        sys.exit(f"{args.env} has no Builds yet")
+    cursor = None
+    while True:
+        page = call("GET", f"environments/{env}/builds/{build}/logs", cursor=cursor)
+        print(page["text"], end="")
+        # An empty page of a running Build means "nothing new yet".
+        if page["complete"] or not page["text"]:
+            print(f"=== {build} {page['status']} ===")
+            return
+        cursor = page["nextCursor"]
+
+
+def prompt_text(args):
+    if args.file:
+        return sys.stdin.read() if args.file == "-" else pathlib.Path(args.file).read_text()
+    return args.prompt or sys.exit("give a prompt, or -f FILE")
+
+
+def cmd_run(args):
+    env_id(args.env)
+    body = {
+        "prompt": {"text": PREAMBLE + prompt_text(args)},
+        "env": {"type": "cloud", "name": args.env},
+        "autoCreatePR": False,
+    }
+    if args.name:
+        body["name"] = args.name
+    if args.model:
+        body["model"] = {"id": args.model}
+    agent = call("POST", "agents", body)["agent"]
+    print(agent["id"], agent["url"])
+
+
+def cmd_send(args):
+    body = {"prompt": {"text": prompt_text(args)}}
+    if args.steer:
+        body["delivery"] = "steer"
+    call("POST", f"agents/{args.agent}/runs", body)
+
+
+def latest_run(agent):
+    return call("GET", f"agents/{agent}/runs/{call('GET', f'agents/{agent}')['latestRunId']}")
+
+
+def cmd_wait(args):
+    failures = 0
+    while True:
+        try:
+            run = latest_run(args.agent)
+            failures = 0
+        except OSError as error:
+            # Rate limits, server errors and a dropped network pass; a wrong ID or key does not.
+            failures += 1
+            if failures > 20 or getattr(error, "code", 500) in (400, 401, 403, 404):
+                raise
+            run = {"status": "UNKNOWN"}
+        if run["status"] in DONE:
+            break
+        time.sleep(15)
+    print(run.get("result") or "(no final message)")
+    print(f"=== {run['status']} after {run.get('durationMs', 0) // 1000}s ===")
+    for branch in run.get("git", {}).get("branches", []):
+        print("pushed:", branch["repoUrl"], branch.get("branch"), branch.get("prUrl", ""))
+    sys.exit(run["status"] != "FINISHED")
+
+
+def cmd_ls(args):
+    for agent in call("GET", "agents", limit=args.limit)["items"]:
+        print(agent["id"], agent["status"], agent["createdAt"], agent.get("name", ""), sep="\t")
+
+
+def cmd_artifacts(args):
+    items = call("GET", f"agents/{args.agent}/artifacts")["items"]
+    for item in items:
+        print(item["sizeBytes"], item["path"], sep="\t")
+    if not args.out:
+        return
+    out = pathlib.Path(args.out).resolve()
+    for item in items:
+        target = (out / item["path"]).resolve()
+        if not target.is_relative_to(out):
+            sys.exit(f"refusing to write outside {out}: {item['path']}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # A presigned link: it must not get the Authorization header.
+        link = call("GET", f"agents/{args.agent}/artifacts/download", path=item["path"])["url"]
+        with urllib.request.urlopen(link, timeout=300) as response:
+            target.write_bytes(response.read())
+    print("saved under", out)
+
+
+def cmd_cancel(args):
+    call("POST", f"agents/{args.agent}/runs/{latest_run(args.agent)['id']}/cancel")
+
+
+def cmd_archive(args):
+    call("POST", f"agents/{args.agent}/archive")
+
+
+def cmd_api(args):
+    show(call(args.method.upper(), args.path, json.loads(args.body) if args.body else None))
+
+
+def parser():
+    top = argparse.ArgumentParser(prog="grokcloud", description=__doc__.split("\n")[0])
+    sub = top.add_subparsers(required=True, metavar="COMMAND")
+
+    def add(group, name, func, text, *names):
+        command = group.add_parser(name, help=text, description=text)
+        command.set_defaults(func=func)
+        for argument in names:
+            command.add_argument(argument)
+        return command
+
+    add(sub, "login", cmd_login, "store an API key in the macOS Keychain (run by the user)")
+    add(sub, "logout", cmd_logout, "remove the stored API key")
+
+    env = sub.add_parser("env", help="saved environments").add_subparsers(required=True, metavar="COMMAND")
+    add(env, "list", cmd_env_list, "list environments: name, ID, repositories")
+    add(env, "apply", cmd_env_apply, "create or update the environments a JSON file defines", "file")
+    add(env, "build", cmd_env_build, "start a Build that agents will start from", "env")
+    add(env, "builds", cmd_env_builds, "show the last 10 Builds", "env")
+    add(env, "log", cmd_env_log, "print a Build's log so far (default: the newest)", "env").add_argument(
+        "build", nargs="?"
+    )
+
+    run = add(sub, "run", cmd_run, "start an agent on an environment; prints its ID and URL", "env")
+    run.add_argument("--name", help="chat title")
+    run.add_argument("--model", help="model ID; default: the account's default model")
+    send = add(sub, "send", cmd_send, "send a follow-up to an idle agent", "agent")
+    send.add_argument("--steer", action="store_true", help="reach an agent that is still running")
+    for command in (run, send):
+        command.add_argument("prompt", nargs="?")
+        command.add_argument("-f", "--file", help="read the prompt from a file, - for stdin")
+
+    add(sub, "wait", cmd_wait, "block until the latest run ends and print its result; exit 0 if it finished", "agent")
+    add(sub, "ls", cmd_ls, "list recent agents").add_argument("--limit", type=int, default=20)
+    add(sub, "artifacts", cmd_artifacts, "list an agent's artifacts", "agent").add_argument(
+        "-o", "--out", help="also download them into this folder"
+    )
+    add(sub, "cancel", cmd_cancel, "stop the latest run", "agent")
+    add(sub, "archive", cmd_archive, "archive an agent", "agent")
+    add(sub, "api", cmd_api, "call any endpoint, for example: api GET models", "method", "path").add_argument(
+        "body", nargs="?", help="JSON"
+    )
+    return top
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        args.func(args)
+    except urllib.error.HTTPError as error:
+        sys.exit(f"HTTP {error.code}: {error.read().decode(errors='replace')}")
+    except (urllib.error.URLError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
+
+
+if __name__ == "__main__":
+    main()

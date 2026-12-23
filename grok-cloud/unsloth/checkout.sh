@@ -3,7 +3,7 @@
 # Usage: checkout.sh [<repo>=<ref> ...]    repos not named go to upstream's default branch
 #   <ref>: a branch, tag or full commit SHA on upstream, pr/<number>, or fork:<branch>
 # Example: checkout.sh unsloth=pr/1234 unsloth-zoo=fork:my-branch
-# REPOS overrides the folder that holds the checkouts.
+# REPOS overrides the folder that holds the checkouts. Edits inside submodules are discarded.
 set -euo pipefail
 
 case "$(uname -s)" in
@@ -55,7 +55,7 @@ for repo in unsloth unsloth-zoo llama.cpp stable-diffusion.cpp; do
     git -C "$dir" checkout -q --no-track -B "$branch" FETCH_HEAD
     if [ -f "$dir/.gitmodules" ]; then
         git -C "$dir" submodule sync -q --recursive
-        git -C "$dir" submodule update -q --init --recursive --depth 1
+        git -C "$dir" submodule update -q --init --recursive --force --depth 1
     fi
     echo "$repo: ${ref:-upstream $branch} at $(git -C "$dir" log -1 --format='%h %cs %s')"
 done

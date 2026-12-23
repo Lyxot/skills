@@ -27,9 +27,10 @@ Invoke-Native { & $Bash $Checkout @RefArgs }
 Step 'Unsloth installer (--local)'
 $env:UNSLOTH_SKIP_AUTOSTART = '1'
 $env:UNSLOTH_NONINTERACTIVE = '1'
+# `$?` too: a script that does not even parse leaves $LASTEXITCODE unset, and that exits 0.
 Push-Location (Join-Path $Repos 'unsloth')
 try {
-    Invoke-Native { powershell -NoProfile -ExecutionPolicy Bypass -Command '$ProgressPreference = ''SilentlyContinue''; & ./install.ps1 --local; exit $LASTEXITCODE' }
+    Invoke-Native { powershell -NoProfile -ExecutionPolicy Bypass -Command '$ProgressPreference = ''SilentlyContinue''; & ./install.ps1 --local; if (-not $?) { exit 1 }; exit $LASTEXITCODE' }
 } finally { Pop-Location }
 
 # The installer may have just added uv to the user PATH, which this process does not see.
