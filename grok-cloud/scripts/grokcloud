@@ -283,8 +283,8 @@ def parser():
 
     run = add(sub, "run", cmd_run, "start an agent on an environment; prints its ID and URL", "env")
     run.add_argument("--name", help="chat title")
-    # Named, because the API's own fallback can be a retired model, which it then rejects.
-    run.add_argument("--model", default="default", help="ID from `api GET models`; default: Auto")
+    # Named, because the API's own fallback can be a retired model or one paid from credits.
+    run.add_argument("--model", default="grok-4.7", help="ID from `api GET models`; default: %(default)s")
     send = add(sub, "send", cmd_send, "send a follow-up to an idle agent", "agent")
     send.add_argument("--steer", action="store_true", help="reach an agent that is still running")
     for command in (run, send):
