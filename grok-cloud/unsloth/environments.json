@@ -1,0 +1,65 @@
+[
+  {
+    "name": "unsloth-ubuntu",
+    "repos": [
+      {
+        "url": "https://github.com/Lyxot/unsloth"
+      },
+      {
+        "url": "https://github.com/Lyxot/unsloth-zoo"
+      },
+      {
+        "url": "https://github.com/Lyxot/llama.cpp"
+      },
+      {
+        "url": "https://github.com/Lyxot/stable-diffusion.cpp"
+      }
+    ],
+    "environment": {
+      "platform": "ubuntu",
+      "install": "rm -rf ~/skills && git clone -q --depth 1 https://github.com/Lyxot/skills.git ~/skills && bash ~/skills/grok-cloud/unsloth/setup.sh"
+    }
+  },
+  {
+    "name": "unsloth-macos",
+    "repos": [
+      {
+        "url": "https://github.com/Lyxot/unsloth"
+      },
+      {
+        "url": "https://github.com/Lyxot/unsloth-zoo"
+      },
+      {
+        "url": "https://github.com/Lyxot/llama.cpp"
+      },
+      {
+        "url": "https://github.com/Lyxot/stable-diffusion.cpp"
+      }
+    ],
+    "environment": {
+      "platform": "macos",
+      "install": "rm -rf ~/skills && git clone -q --depth 1 https://github.com/Lyxot/skills.git ~/skills && bash ~/skills/grok-cloud/unsloth/setup.sh"
+    }
+  },
+  {
+    "name": "unsloth-windows",
+    "repos": [
+      {
+        "url": "https://github.com/Lyxot/unsloth"
+      },
+      {
+        "url": "https://github.com/Lyxot/unsloth-zoo"
+      },
+      {
+        "url": "https://github.com/Lyxot/llama.cpp"
+      },
+      {
+        "url": "https://github.com/Lyxot/stable-diffusion.cpp"
+      }
+    ],
+    "environment": {
+      "platform": "windows",
+      "install": "$ErrorActionPreference = 'Stop'\n$s = \"$env:USERPROFILE\\skills\"\nif (Test-Path $s) { Remove-Item -Recurse -Force $s }\ngit clone -q --depth 1 https://github.com/Lyxot/skills.git $s\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\npowershell -NoProfile -ExecutionPolicy Bypass -File \"$s\\grok-cloud\\unsloth\\setup.ps1\"\nexit $LASTEXITCODE"
+    }
+  }
+]

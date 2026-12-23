@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Prepare a Grok Build cloud machine (Ubuntu or macOS) for Unsloth work. Safe to rerun.
-# The checkout's own installer builds the venv; this only adds the fork overlay and dev tools.
-# Usage: setup.sh [repos-dir]    (default: /agent/repos)
+# The checkout's own installer builds the venv; this only adds the editable unsloth-zoo and dev tools.
+# Usage: setup.sh [<repo>=<ref> ...]    refs as in checkout.sh; default: upstream's default branches
 set -euo pipefail
 
-REPOS="${1:-/agent/repos}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+export REPOS="${REPOS:-/agent/repos}"
 VENV_PY="${UNSLOTH_STUDIO_HOME:-$HOME/.unsloth/studio}/unsloth_studio/bin/python"
 export PATH="$HOME/.local/bin:$PATH"
 
 step() { printf '\n==> [%ss] %s\n' "$SECONDS" "$*"; }
+
+step "Check out"
+bash "$HERE/checkout.sh" "$@"
 
 step "Native build tools"
 if [ "$(uname -s)" = Darwin ]; then
@@ -23,13 +27,6 @@ else
     sudo update-alternatives --set cc /usr/bin/gcc
     sudo update-alternatives --set c++ /usr/bin/g++
 fi
-
-step "Submodules"
-for repo in "$REPOS"/*/; do
-    if [ -f "$repo/.gitmodules" ]; then
-        git -C "$repo" submodule update --init --recursive --depth 1
-    fi
-done
 
 step "Unsloth installer (--local)"
 (cd "$REPOS/unsloth" && UNSLOTH_SKIP_AUTOSTART=1 sh ./install.sh --local </dev/null)
@@ -50,16 +47,5 @@ fi
 step "Check"
 # Not from $REPOS: there `import unsloth` finds the checkout folder, not the package.
 cd "$HOME"
-"$VENV_PY" - <<'EOF'
-import importlib.metadata as md, platform, sys
-import torch, unsloth, unsloth_zoo  # unsloth_zoo refuses to load before unsloth
-print("python", platform.python_version(), sys.executable)
-print("unsloth-zoo from", unsloth_zoo.__file__)
-for name in ("unsloth", "unsloth-zoo", "torch", "transformers", "mlx", "mlx-vlm", "pytest", "playwright"):
-    try:
-        print(name, md.version(name))
-    except md.PackageNotFoundError:
-        print(name, "not installed")
-print("cuda", torch.cuda.is_available(), "mps", torch.backends.mps.is_available())
-EOF
+"$VENV_PY" "$HERE/check.py"
 step "Done: $VENV_PY"
