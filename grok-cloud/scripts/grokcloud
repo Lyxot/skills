@@ -178,11 +178,10 @@ def cmd_run(args):
         "prompt": {"text": PREAMBLE + prompt_text(args)},
         "env": {"type": "cloud", "name": args.env},
         "autoCreatePR": False,
+        "model": {"id": args.model},
     }
     if args.name:
         body["name"] = args.name
-    if args.model:
-        body["model"] = {"id": args.model}
     agent = call("POST", "agents", body)["agent"]
     print(agent["id"], agent["url"])
 
@@ -284,7 +283,8 @@ def parser():
 
     run = add(sub, "run", cmd_run, "start an agent on an environment; prints its ID and URL", "env")
     run.add_argument("--name", help="chat title")
-    run.add_argument("--model", help="model ID; default: the account's default model")
+    # Named, because the API's own fallback can be a retired model, which it then rejects.
+    run.add_argument("--model", default="default", help="ID from `api GET models`; default: Auto")
     send = add(sub, "send", cmd_send, "send a follow-up to an idle agent", "agent")
     send.add_argument("--steer", action="store_true", help="reach an agent that is still running")
     for command in (run, send):
