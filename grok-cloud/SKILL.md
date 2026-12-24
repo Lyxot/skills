@@ -27,7 +27,11 @@ Everything happens at https://cursor.com/agents and https://grok.com/dashboard/c
 
 If Chrome is not connected or shows a login page, ask the user to connect the extension or sign in. Never sign in for them. If you have no Chrome tools at all, say so and stop.
 
-Work in a tab you opened, leave the user's tabs alone, and close yours at the end.
+**Use your own new tab, and close it when you finish.** Other agents and the user work in the same Chrome.
+
+- Open one with `tabs_create_mcp`, note its `tabId`, and pass that ID in every call. Never reuse a tab that was already there, even one showing the same page.
+- Close it with `tabs_close_mcp` when you finish, also when the work failed. Close only tabs you created.
+- Closing the tab does not stop the cloud agent. For a long run, note the agent's URL, close the tab, and open a new one to read the result.
 
 ### Start an agent
 
@@ -40,7 +44,7 @@ Work in a tab you opened, leave the user's tabs alone, and close yours at the en
 ### Follow it
 
 - While it works, the send button is a stop button. Read the result with `get_page_text`, not from screenshots. Wait about 6 seconds after opening the page: read too early, it returns only the sidebar.
-- Do not sit and watch: do other work, then reload the page and read it. Pages go stale, so reload before concluding that nothing happened.
+- Do not sit and watch: do other work, then open its URL again and read it. Pages go stale, so reload before concluding that nothing happened.
 - **Finished means the agent stopped, not that the tests passed**: read the result.
 - Send follow-ups in the same chat for related steps: the machine keeps its files. Start separate agents for independent work or different systems.
 - The right panel has **Terminal** and **Desktop**, on the same machine the agent uses. Use them for UI checks, to watch an app live, or to poke at a failure by hand.
