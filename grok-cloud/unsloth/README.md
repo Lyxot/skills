@@ -7,6 +7,7 @@ Environments `unsloth-ubuntu`, `unsloth-macos` and `unsloth-windows` hold the fo
 | `environments.json` | the three environments' settings, as entered on the dashboard |
 | `setup.sh`, `setup.ps1` | the whole setup; run by every Build, safe to rerun |
 | `checkout.sh` | checks out upstream, or the refs you name; all three systems |
+| `colab.sh` | the same setup on a Google Colab machine; see the `colab` skill |
 | `check.py` | prints versions, fails if Unsloth is not imported from the checkouts |
 
 The scripts name no versions on purpose: the checkout's `install.sh` / `install.ps1` decides what goes into the venv. Keep it that way, so they only change when the steps do.

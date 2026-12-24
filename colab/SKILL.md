@@ -79,6 +79,20 @@ Codes 90 to 93 are reserved, so jobs should not exit with them. Each poll is a `
 
 **[untested]**: a job running past 1 h on this account, and whether Colab counts a detached job as activity. 0.8.1 has no keep-alive daemon and leaves liveness to kernel activity, and a detached job leaves the kernel idle, so `wait`'s polls may be what keeps the VM alive; keep `--every` at a few minutes or less. On the free tier, under 0.7.2, one idle T4 was reset within about 2 h of its last command, wiping `/content` [here]. Copy results off as soon as a job ends.
 
+## Unsloth tests, builds and UI checks on a CPU machine
+
+A CPU machine (0.08 CU/h, 2 vCPUs, 12 GB RAM) runs a PR's tests, Linux builds, the installer and browser UI checks. Installing everything takes about 9 minutes, so keep one session for related checks and stop it after the last.
+
+```bash
+colab new -s pr1234
+~/.agents/skills/colab/scripts/colab-job launch -s pr1234 --id setup -- bash -c 'git clone -q --depth 1 https://github.com/Lyxot/skills.git /content/skills && bash /content/skills/grok-cloud/unsloth/colab.sh unsloth=pr/1234'
+~/.agents/skills/colab/scripts/colab-job launch -s pr1234 --id tests -- bash -c 'cd /content/repos/unsloth && env -u PYTHONPATH -u MPLBACKEND /content/studio/unsloth_studio/bin/python -m pytest -q -p no:cacheprovider studio/backend/tests/test_x.py'
+```
+
+- Wait for `setup` before launching `tests`. Refs are those of `grok-cloud/unsloth/checkout.sh`: `pr/<number>`, `fork:<branch>`, a branch, tag or SHA; repos you do not name go to upstream. For unpushed work, upload a diff and `git apply` it.
+- Add `--gpu T4` only when the test needs CUDA: the same setup, 13 times the price.
+- **UI checks:** start `studio/backend/run.py --host 127.0.0.1 --port 8899` with that Python, drive it with headless Playwright Chromium (installed by the setup), and `colab download` the screenshots. There is no desktop to watch; use `grok-cloud` for that, or for macOS and Windows.
+
 ## Moving code and data
 
 - Downloads on the VM are fast (~200 MB/s from PyTorch's CDN) [here]; `colab upload` from this Mac ran at ~3.5 MB/s and `colab download` at ~7 MB/s [here]. Fetch datasets and weights on the VM (`wget`, `git clone`, Hugging Face), never push them from the Mac.

@@ -109,7 +109,7 @@ Every job that ran is recorded when it finishes (a job inside another gated job 
 
 ## Rules
 
-- Never run gated work on this machine outside `hwgate` because a slot is busy. Wait, or move work that does not need this machine to a cloud one: `colab` for CUDA or Linux CPU work, `grok-cloud` for tests, builds and UI checks.
+- Never run gated work on this machine outside `hwgate` because a slot is busy. Wait, or move work that does not need this machine to a cloud one: `colab` for anything that runs on Linux, `grok-cloud` for macOS, Windows or a real desktop.
 - Never pass `--user-override` without the user's explicit, verbatim instruction for that takeover.
 - Never raise `--priority` unless the user asked for that job to go first.
 - Never run `pause-stable`, `resume-stable`, `kill`, `priority` or `next` unless the user asked.

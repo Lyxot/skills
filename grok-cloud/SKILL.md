@@ -91,7 +91,8 @@ Rules:
 
 ## Limits
 
-- No GPU compute on any system. macOS has a virtual GPU: Metal works with little memory.
+- **The weekly allowance is small and shared by every agent.** `Weekly usage limit reached` under the chat means no agent starts until it resets: do not buy credits or retry, use `colab` or run locally. Prefer `colab` for anything that runs on Linux.
+- No CUDA on any system. macOS has a virtual GPU: Metal works with about 7 GB. The chip varies, so compare numerics only within one machine, and never use its timings.
 - Windows and macOS are in beta. macOS can be out of capacity (`No capacity is available`): retry later. No Docker on macOS.
 - Processes stop when an agent goes idle and its machine sleeps; files stay. Start servers again after a pause.
 - A machine is not permanent (macOS: 7 days at most). Copy out what you need as artifacts.
